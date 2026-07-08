@@ -5,11 +5,11 @@ import (
 	"database/sql"
 )
 
-type Migrationtype string
+type MigrationType string
 
 const (
-	MigrationTypeSQL Migrationtype = "sql"
-	MigrationTypeGo  Migrationtype = "go"
+	MigrationTypeSQL MigrationType = "sql"
+	MigrationTypeGo  MigrationType = "go"
 )
 
 type MigrationFunc func(ctx context.Context, tx *sql.Tx) error
@@ -24,7 +24,7 @@ type GoMigration struct {
 type Migration struct {
 	Version  string
 	Name     string
-	Type     Migrationtype
+	Type     MigrationType
 	Checksum string
 	UpSQL    string
 	DownSQL  string
