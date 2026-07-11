@@ -18,6 +18,8 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/sqlparser"
 )
 
+var bomPrefix = []byte("\xef\xbb\xbf")
+
 var (
 	ErrInvalidMigrationFilename = errors.New("invalid migration file name")
 	ErrInvalidMigrationFile     = errors.New("invalid migration file")
@@ -113,7 +115,7 @@ func (s *SQLSource) loadMigration(path, version, name string) (domain.Migration,
 		)
 	}
 
-	parseData := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // Remove BOM if present
+	parseData := bytes.TrimPrefix(data, bomPrefix) // Remove BOM if present
 
 	sections, err := sqlparser.Parse(string(parseData))
 	if err != nil {
