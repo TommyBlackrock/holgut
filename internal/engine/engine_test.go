@@ -1,0 +1,285 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
+)
+
+func TestEngineUpAppliesPendingMigrations(t *testing.T) {
+	recorder := &callRecorder{}
+
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "checksum-2"),
+	}
+
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "checksum-1"),
+	}
+
+	txStore := &fakeTxStore{recorder: recorder}
+	store := &fakeStore{
+		recorder: recorder,
+		applied:  applied,
+		txStore:  txStore,
+	}
+	source := &fakeSource{
+		recorder:   recorder,
+		migrations: migrations,
+	}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	report, err := engine.Up(context.Background())
+	if err != nil {
+		t.Fatalf("Up() error = %v", err)
+	}
+
+	wantPlanned := []string{"20260701120002"}
+	if !slices.Equal(migrationVersions(report.Planned), wantPlanned) {
+		t.Fatalf("planned = %v, want %v", migrationVersions(report.Planned), wantPlanned)
+	}
+
+	wantApplied := []string{"20260701120002"}
+	if !slices.Equal(migrationVersions(report.Applied), wantApplied) {
+		t.Fatalf("applied = %v, want %v", migrationVersions(report.Applied), wantApplied)
+	}
+
+	wantCalls := []string{
+		"source.all",
+		"lock.acquire",
+		"store.ensure_version_table",
+		"store.applied_versions",
+		"store.with_tx.begin",
+		"tx.exec:20260701120002:up",
+		"tx.mark_applied:20260701120002",
+		"store.with_tx.commit",
+		"lock.release",
+	}
+
+	if !slices.Equal(recorder.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", recorder.calls, wantCalls)
+	}
+}
+
+func TestEngineUpMarksFailedAndStopsWhenMigrationFails(t *testing.T) {
+	recorder := &callRecorder{}
+	execErr := errors.New("exec migration failed")
+
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "checksum-2"),
+		newMigration("20260701120003", "create_comments", "checksum-3"),
+	}
+
+	txStore := &fakeTxStore{
+		recorder: recorder,
+		execErrByVersion: map[string]error{
+			"20260701120002": execErr,
+		},
+	}
+	store := &fakeStore{
+		recorder: recorder,
+		txStore:  txStore,
+	}
+	source := &fakeSource{
+		recorder:   recorder,
+		migrations: migrations,
+	}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	report, err := engine.Up(context.Background())
+	if !errors.Is(err, execErr) {
+		t.Fatalf("Up() error = %v, want execErr", err)
+	}
+
+	wantPlanned := []string{
+		"20260701120001",
+		"20260701120002",
+		"20260701120003",
+	}
+	if !slices.Equal(migrationVersions(report.Planned), wantPlanned) {
+		t.Fatalf("planned = %v, want %v", migrationVersions(report.Planned), wantPlanned)
+	}
+
+	wantApplied := []string{"20260701120001"}
+	if !slices.Equal(migrationVersions(report.Applied), wantApplied) {
+		t.Fatalf("applied = %v, want %v", migrationVersions(report.Applied), wantApplied)
+	}
+
+	if store.markFailedCalls != 1 {
+		t.Fatalf("markFailedCalls = %d, want 1", store.markFailedCalls)
+	}
+
+	wantCalls := []string{
+		"source.all",
+		"lock.acquire",
+		"store.ensure_version_table",
+		"store.applied_versions",
+		"store.with_tx.begin",
+		"tx.exec:20260701120001:up",
+		"tx.mark_applied:20260701120001",
+		"store.with_tx.commit",
+		"store.with_tx.begin",
+		"tx.exec:20260701120002:up",
+		"store.with_tx.rollback",
+		"store.mark_failed:20260701120002",
+		"lock.release",
+	}
+
+	if !slices.Equal(recorder.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", recorder.calls, wantCalls)
+	}
+}
+
+type callRecorder struct {
+	calls []string
+}
+
+func (r *callRecorder) add(call string) {
+	r.calls = append(r.calls, call)
+}
+
+type fakeSource struct {
+	recorder   *callRecorder
+	migrations []domain.Migration
+	err        error
+}
+
+func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
+	s.recorder.add("source.all")
+
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	return s.migrations, nil
+}
+
+type fakeStore struct {
+	recorder *callRecorder
+	applied  []domain.VersionRecord
+	txStore  TxStore
+
+	ensureErr       error
+	appliedErr      error
+	withTxErr       error
+	markFailedErr   error
+	markFailedCalls int
+}
+
+func (s *fakeStore) EnsureVersionTable(ctx context.Context) error {
+	s.recorder.add("store.ensure_version_table")
+	return s.ensureErr
+}
+
+func (s *fakeStore) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {
+	s.recorder.add("store.applied_versions")
+
+	if s.appliedErr != nil {
+		return nil, s.appliedErr
+	}
+
+	return s.applied, nil
+}
+
+func (s *fakeStore) AllVersions(ctx context.Context) ([]domain.VersionRecord, error) {
+	panic("not implemented")
+}
+
+func (s *fakeStore) DBVersion(ctx context.Context) (string, error) {
+	panic("not implemented")
+}
+
+func (s *fakeStore) WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	s.recorder.add("store.with_tx.begin")
+
+	if s.withTxErr != nil {
+		return s.withTxErr
+	}
+
+	if err := fn(ctx, s.txStore); err != nil {
+		s.recorder.add("store.with_tx.rollback")
+		return err
+	}
+
+	s.recorder.add("store.with_tx.commit")
+	return nil
+}
+
+func (s *fakeStore) MarkFailed(
+	ctx context.Context,
+	migration domain.Migration,
+	cause error,
+	duration time.Duration,
+) error {
+	s.markFailedCalls++
+	s.recorder.add("store.mark_failed:" + migration.Version)
+
+	return s.markFailedErr
+}
+
+type fakeTxStore struct {
+	recorder *callRecorder
+
+	execErr          error
+	execErrByVersion map[string]error
+	markAppliedErr   error
+}
+
+func (s *fakeTxStore) ExecMigration(
+	ctx context.Context,
+	migration domain.Migration,
+	direction domain.Direction,
+) error {
+	s.recorder.add("tx.exec:" + migration.Version + ":" + string(direction))
+	if err, ok := s.execErrByVersion[migration.Version]; ok {
+		return err
+	}
+	return s.execErr
+}
+
+func (s *fakeTxStore) MarkApplied(
+	ctx context.Context,
+	migration domain.Migration,
+	duration time.Duration,
+) error {
+	s.recorder.add("tx.mark_applied:" + migration.Version)
+	return s.markAppliedErr
+}
+
+func (s *fakeTxStore) MarkRolledBack(
+	ctx context.Context,
+	migration domain.Migration,
+	duration time.Duration,
+) error {
+	panic("not implemented")
+}
+
+type fakeLocker struct {
+	recorder *callRecorder
+
+	acquireErr error
+	releaseErr error
+}
+
+func (l *fakeLocker) Acquire(ctx context.Context) (func(context.Context) error, error) {
+	l.recorder.add("lock.acquire")
+
+	if l.acquireErr != nil {
+		return nil, l.acquireErr
+	}
+
+	return func(ctx context.Context) error {
+		l.recorder.add("lock.release")
+		return l.releaseErr
+	}, nil
+}
