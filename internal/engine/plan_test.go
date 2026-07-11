@@ -109,6 +109,65 @@ func TestPlanUpReturnsDuplicateMigrationVersionError(t *testing.T) {
 	}
 }
 
+func TestPlanDownReturnsLatestAppliedMigration(t *testing.T) {
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "checksum-2"),
+		newMigration("20260701120003", "create_comments", "checksum-3"),
+	}
+
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "checksum-1"),
+		newAppliedRecord("20260701120002", "create_posts", "checksum-2"),
+	}
+
+	got, err := planDown(migrations, applied)
+	if err != nil {
+		t.Fatalf("planDown() error = %v", err)
+	}
+
+	if got.Version != "20260701120002" {
+		t.Fatalf("version = %q, want %q", got.Version, "20260701120002")
+	}
+}
+
+func TestPlanDownReturnsNoAppliedMigrationsError(t *testing.T) {
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+	}
+
+	_, err := planDown(migrations, nil)
+	if !errors.Is(err, ErrNoAppliedMigrations) {
+		t.Fatalf("planDown() error = %v, want ErrNoAppliedMigrations", err)
+	}
+}
+
+func TestPlanDownReturnsChangedMigrationError(t *testing.T) {
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "new-checksum"),
+	}
+
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "old-checksum"),
+	}
+
+	_, err := planDown(migrations, applied)
+	if !errors.Is(err, ErrChangedMigration) {
+		t.Fatalf("planDown() error = %v, want ErrChangedMigration", err)
+	}
+}
+
+func TestPlanDownReturnsOrphanedMigrationError(t *testing.T) {
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "checksum-1"),
+	}
+
+	_, err := planDown(nil, applied)
+	if !errors.Is(err, ErrOrphanedMigration) {
+		t.Fatalf("planDown() error = %v, want ErrOrphanedMigration", err)
+	}
+}
+
 func newMigration(version string, name string, checksum string) domain.Migration {
 	return domain.Migration{
 		Version:  version,
