@@ -140,6 +140,66 @@ func TestEngineUpMarksFailedAndStopsWhenMigrationFails(t *testing.T) {
 	}
 }
 
+func TestEngineDownRollsBackLatestAppliedMigration(t *testing.T) {
+	recorder := &callRecorder{}
+
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "checksum-2"),
+		newMigration("20260701120003", "create_comments", "checksum-3"),
+	}
+
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "checksum-1"),
+		newAppliedRecord("20260701120002", "create_posts", "checksum-2"),
+	}
+
+	txStore := &fakeTxStore{recorder: recorder}
+	store := &fakeStore{
+		recorder: recorder,
+		applied:  applied,
+		txStore:  txStore,
+	}
+	source := &fakeSource{
+		recorder:   recorder,
+		migrations: migrations,
+	}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	report, err := engine.Down(context.Background())
+	if err != nil {
+		t.Fatalf("Down() error = %v", err)
+	}
+
+	wantPlanned := []string{"20260701120002"}
+	if !slices.Equal(migrationVersions(report.Planned), wantPlanned) {
+		t.Fatalf("planned = %v, want %v", migrationVersions(report.Planned), wantPlanned)
+	}
+
+	wantRolledBack := []string{"20260701120002"}
+	if !slices.Equal(migrationVersions(report.RolledBack), wantRolledBack) {
+		t.Fatalf("rolled back = %v, want %v", migrationVersions(report.RolledBack), wantRolledBack)
+	}
+
+	wantCalls := []string{
+		"source.all",
+		"lock.acquire",
+		"store.ensure_version_table",
+		"store.applied_versions",
+		"store.with_tx.begin",
+		"tx.exec:20260701120002:down",
+		"tx.mark_rolled_back:20260701120002",
+		"store.with_tx.commit",
+		"lock.release",
+	}
+
+	if !slices.Equal(recorder.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", recorder.calls, wantCalls)
+	}
+}
+
 type callRecorder struct {
 	calls []string
 }
@@ -261,7 +321,8 @@ func (s *fakeTxStore) MarkRolledBack(
 	migration domain.Migration,
 	duration time.Duration,
 ) error {
-	panic("not implemented")
+	s.recorder.add("tx.mark_rolled_back:" + migration.Version)
+	return nil
 }
 
 type fakeLocker struct {

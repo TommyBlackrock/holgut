@@ -17,8 +17,9 @@ type Engine struct {
 }
 
 type Report struct {
-	Planned []domain.Migration
-	Applied []domain.Migration
+	Planned    []domain.Migration
+	Applied    []domain.Migration
+	RolledBack []domain.Migration
 }
 
 func New(source Source, store Store, locker Locker) *Engine {
@@ -88,6 +89,67 @@ func (e *Engine) Up(ctx context.Context) (report Report, err error) {
 
 		report.Applied = append(report.Applied, migration)
 	}
+
+	return report, nil
+}
+
+func (e *Engine) Down(ctx context.Context) (report Report, err error) {
+	migrations, err := e.source.All(ctx)
+	if err != nil {
+		return report, fmt.Errorf("load migrations: %w", err)
+	}
+
+	release, err := e.locker.Acquire(ctx)
+	if err != nil {
+		return report, fmt.Errorf("acquire migration lock: %w", err)
+	}
+	defer func() {
+		if releaseErr := releaseLock(release); releaseErr != nil && err == nil {
+			err = releaseErr
+		}
+	}()
+
+	if err := e.store.EnsureVersionTable(ctx); err != nil {
+		return report, fmt.Errorf("ensure version table: %w", err)
+	}
+
+	applied, err := e.store.AppliedVersions(ctx)
+	if err != nil {
+		return report, fmt.Errorf("list applied migrations: %w", err)
+	}
+
+	migration, err := planDown(migrations, applied)
+	if err != nil {
+		return report, fmt.Errorf("plan down migration: %w", err)
+	}
+
+	report.Planned = []domain.Migration{migration}
+
+	startedAt := time.Now()
+
+	err = e.store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+		if err := tx.ExecMigration(ctx, migration, domain.DirectionDown); err != nil {
+			return err
+		}
+
+		return tx.MarkRolledBack(ctx, migration, time.Since(startedAt))
+	})
+	if err != nil {
+		duration := time.Since(startedAt)
+
+		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
+			return report, fmt.Errorf(
+				"rollback migration %s failed: %w; additionally failed to mark migration failed: %v",
+				migration.Version,
+				err,
+				markErr,
+			)
+		}
+
+		return report, fmt.Errorf("rollback migration %s failed: %w", migration.Version, err)
+	}
+
+	report.RolledBack = append(report.RolledBack, migration)
 
 	return report, nil
 }
