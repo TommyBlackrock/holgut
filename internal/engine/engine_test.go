@@ -338,6 +338,89 @@ func TestEngineRedoRollsBackAndAppliesLatestMigration(t *testing.T) {
 	}
 }
 
+func TestEngineRedoMarksFailedWhenDownFails(t *testing.T) {
+	recorder := &callRecorder{}
+	downErr := errors.New("redo down failed")
+
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "checksum-2"),
+	}
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "checksum-1"),
+		newAppliedRecord("20260701120002", "create_posts", "checksum-2"),
+	}
+
+	txStore := &fakeTxStore{
+		recorder: recorder,
+		execErrByVersionDirection: map[string]error{
+			execKey("20260701120002", domain.DirectionDown): downErr,
+		},
+	}
+	store := &fakeStore{recorder: recorder, applied: applied, txStore: txStore}
+	source := &fakeSource{recorder: recorder, migrations: migrations}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	report, err := engine.Redo(context.Background())
+	if !errors.Is(err, downErr) {
+		t.Fatalf("Redo() error = %v, want downErr", err)
+	}
+
+	if len(report.RolledBack) != 0 {
+		t.Fatalf("rolled back = %v, want empty", migrationVersions(report.RolledBack))
+	}
+	if len(report.Applied) != 0 {
+		t.Fatalf("applied = %v, want empty", migrationVersions(report.Applied))
+	}
+	if store.markFailedCalls != 1 {
+		t.Fatalf("markFailedCalls = %d, want 1", store.markFailedCalls)
+	}
+}
+
+func TestEngineRedoMarksFailedWhenUpFails(t *testing.T) {
+	recorder := &callRecorder{}
+	upErr := errors.New("redo up failed")
+
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "checksum-2"),
+	}
+	applied := []domain.VersionRecord{
+		newAppliedRecord("20260701120001", "create_users", "checksum-1"),
+		newAppliedRecord("20260701120002", "create_posts", "checksum-2"),
+	}
+
+	txStore := &fakeTxStore{
+		recorder: recorder,
+		execErrByVersionDirection: map[string]error{
+			execKey("20260701120002", domain.DirectionUp): upErr,
+		},
+	}
+	store := &fakeStore{recorder: recorder, applied: applied, txStore: txStore}
+	source := &fakeSource{recorder: recorder, migrations: migrations}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	report, err := engine.Redo(context.Background())
+	if !errors.Is(err, upErr) {
+		t.Fatalf("Redo() error = %v, want upErr", err)
+	}
+
+	wantRolledBack := []string{"20260701120002"}
+	if !slices.Equal(migrationVersions(report.RolledBack), wantRolledBack) {
+		t.Fatalf("rolled back = %v, want %v", migrationVersions(report.RolledBack), wantRolledBack)
+	}
+	if len(report.Applied) != 0 {
+		t.Fatalf("applied = %v, want empty", migrationVersions(report.Applied))
+	}
+	if store.markFailedCalls != 1 {
+		t.Fatalf("markFailedCalls = %d, want 1", store.markFailedCalls)
+	}
+}
+
 type callRecorder struct {
 	calls []string
 }
@@ -428,9 +511,10 @@ func (s *fakeStore) MarkFailed(
 type fakeTxStore struct {
 	recorder *callRecorder
 
-	execErr          error
-	execErrByVersion map[string]error
-	markAppliedErr   error
+	execErr                   error
+	execErrByVersion          map[string]error
+	execErrByVersionDirection map[string]error
+	markAppliedErr            error
 }
 
 func (s *fakeTxStore) ExecMigration(
@@ -439,6 +523,11 @@ func (s *fakeTxStore) ExecMigration(
 	direction domain.Direction,
 ) error {
 	s.recorder.add("tx.exec:" + migration.Version + ":" + string(direction))
+
+	if err, ok := s.execErrByVersionDirection[execKey(migration.Version, direction)]; ok {
+		return err
+	}
+
 	if err, ok := s.execErrByVersion[migration.Version]; ok {
 		return err
 	}
@@ -481,4 +570,8 @@ func (l *fakeLocker) Acquire(ctx context.Context) (func(context.Context) error, 
 		l.recorder.add("lock.release")
 		return l.releaseErr
 	}, nil
+}
+
+func execKey(version string, direction domain.Direction) string {
+	return version + ":" + string(direction)
 }
