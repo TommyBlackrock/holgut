@@ -509,6 +509,37 @@ func TestEngineStatusReturnsMergedStatusRows(t *testing.T) {
 	}
 }
 
+func TestEngineDBVersionReturnsCurrentVersion(t *testing.T) {
+	recorder := &callRecorder{}
+
+	store := &fakeStore{
+		recorder:  recorder,
+		dbVersion: "20260701120002",
+	}
+	source := &fakeSource{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	got, err := engine.DBVersion(context.Background())
+	if err != nil {
+		t.Fatalf("DBVersion() error = %v", err)
+	}
+
+	if got != "20260701120002" {
+		t.Fatalf("version = %q, want %q", got, "20260701120002")
+	}
+
+	wantCalls := []string{
+		"store.ensure_version_table",
+		"store.db_version",
+	}
+
+	if !slices.Equal(recorder.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", recorder.calls, wantCalls)
+	}
+}
+
 type callRecorder struct {
 	calls []string
 }
@@ -534,11 +565,13 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
-	recorder *callRecorder
-	applied  []domain.VersionRecord
-	all      []domain.VersionRecord
-	txStore  TxStore
+	recorder  *callRecorder
+	applied   []domain.VersionRecord
+	all       []domain.VersionRecord
+	txStore   TxStore
+	dbVersion string
 
+	dbVersionErr    error
 	ensureErr       error
 	allErr          error
 	appliedErr      error
@@ -593,7 +626,13 @@ func (s *fakeStore) AllVersions(ctx context.Context) ([]domain.VersionRecord, er
 }
 
 func (s *fakeStore) DBVersion(ctx context.Context) (string, error) {
-	panic("not implemented")
+	s.recorder.add("store.db_version")
+
+	if s.dbVersionErr != nil {
+		return "", s.dbVersionErr
+	}
+
+	return s.dbVersion, nil
 }
 
 func (s *fakeStore) WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error {

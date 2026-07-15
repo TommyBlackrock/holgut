@@ -261,6 +261,19 @@ func (e *Engine) Status(ctx context.Context) ([]domain.StatusRow, error) {
 
 }
 
+func (e *Engine) DBVersion(ctx context.Context) (string, error) {
+	if err := e.store.EnsureVersionTable(ctx); err != nil {
+		return "", fmt.Errorf("ensure version table: %w", err)
+	}
+
+	version, err := e.store.DBVersion(ctx)
+	if err != nil {
+		return "", fmt.Errorf("get db version: %w", err)
+	}
+
+	return version, nil
+}
+
 func buildStatusRows(
 	migrations []domain.Migration,
 	records []domain.VersionRecord,
