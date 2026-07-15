@@ -421,6 +421,94 @@ func TestEngineRedoMarksFailedWhenUpFails(t *testing.T) {
 	}
 }
 
+func TestEngineStatusReturnsMergedStatusRows(t *testing.T) {
+	recorder := &callRecorder{}
+
+	updatedAt := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)
+
+	migrations := []domain.Migration{
+		newMigration("20260701120001", "create_users", "checksum-1"),
+		newMigration("20260701120002", "create_posts", "new-checksum"),
+		newMigration("20260701120004", "create_comments", "checksum-4"),
+		newMigration("20260701120005", "create_tags", "checksum-5"),
+	}
+
+	records := []domain.VersionRecord{
+		{
+			Version:    "20260701120001",
+			Name:       "create_users",
+			Status:     domain.StatusApplied,
+			Checksum:   "checksum-1",
+			UpdatedAt:  updatedAt,
+			DurationMS: 10,
+		},
+		{
+			Version:    "20260701120002",
+			Name:       "create_posts",
+			Status:     domain.StatusApplied,
+			Checksum:   "old-checksum",
+			UpdatedAt:  updatedAt,
+			DurationMS: 20,
+		},
+		{
+			Version:    "20260701120003",
+			Name:       "missing_file",
+			Status:     domain.StatusApplied,
+			Checksum:   "checksum-3",
+			UpdatedAt:  updatedAt,
+			DurationMS: 30,
+		},
+		{
+			Version:      "20260701120005",
+			Name:         "create_tags",
+			Status:       domain.StatusFailed,
+			Checksum:     "checksum-5",
+			UpdatedAt:    updatedAt,
+			DurationMS:   40,
+			ErrorMessage: "boom",
+		},
+	}
+
+	store := &fakeStore{
+		recorder: recorder,
+		all:      records,
+	}
+	source := &fakeSource{
+		recorder:   recorder,
+		migrations: migrations,
+	}
+	locker := &fakeLocker{recorder: recorder}
+
+	engine := New(source, store, locker)
+
+	rows, err := engine.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+
+	want := []statusSummary{
+		{"20260701120001", "create_users", domain.StatusApplied},
+		{"20260701120002", "create_posts", domain.StatusChanged},
+		{"20260701120003", "missing_file", domain.StatusOrphaned},
+		{"20260701120004", "create_comments", domain.StatusPending},
+		{"20260701120005", "create_tags", domain.StatusFailed},
+	}
+
+	if !slices.Equal(statusSummaries(rows), want) {
+		t.Fatalf("rows = %v, want %v", statusSummaries(rows), want)
+	}
+
+	wantCalls := []string{
+		"source.all",
+		"store.ensure_version_table",
+		"store.all_versions",
+	}
+
+	if !slices.Equal(recorder.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", recorder.calls, wantCalls)
+	}
+}
+
 type callRecorder struct {
 	calls []string
 }
@@ -448,13 +536,35 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 type fakeStore struct {
 	recorder *callRecorder
 	applied  []domain.VersionRecord
+	all      []domain.VersionRecord
 	txStore  TxStore
 
 	ensureErr       error
+	allErr          error
 	appliedErr      error
 	withTxErr       error
 	markFailedErr   error
 	markFailedCalls int
+}
+
+type statusSummary struct {
+	version string
+	name    string
+	status  domain.Status
+}
+
+func statusSummaries(rows []domain.StatusRow) []statusSummary {
+	summaries := make([]statusSummary, 0, len(rows))
+
+	for _, row := range rows {
+		summaries = append(summaries, statusSummary{
+			version: row.Version,
+			name:    row.Name,
+			status:  row.Status,
+		})
+	}
+
+	return summaries
 }
 
 func (s *fakeStore) EnsureVersionTable(ctx context.Context) error {
@@ -473,7 +583,13 @@ func (s *fakeStore) AppliedVersions(ctx context.Context) ([]domain.VersionRecord
 }
 
 func (s *fakeStore) AllVersions(ctx context.Context) ([]domain.VersionRecord, error) {
-	panic("not implemented")
+	s.recorder.add("store.all_versions")
+
+	if s.allErr != nil {
+		return nil, s.allErr
+	}
+
+	return s.all, nil
 }
 
 func (s *fakeStore) DBVersion(ctx context.Context) (string, error) {

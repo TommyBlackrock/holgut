@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/domain"
@@ -239,6 +240,83 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 	report.Applied = append(report.Applied, migration)
 
 	return report, nil
+}
+
+func (e *Engine) Status(ctx context.Context) ([]domain.StatusRow, error) {
+	migrations, err := e.source.All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load migrations: %w", err)
+	}
+
+	if err := e.store.EnsureVersionTable(ctx); err != nil {
+		return nil, fmt.Errorf("ensure version table: %w", err)
+	}
+
+	records, err := e.store.AllVersions(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list migration versions: %w", err)
+	}
+
+	return buildStatusRows(migrations, records), nil
+
+}
+
+func buildStatusRows(
+	migrations []domain.Migration,
+	records []domain.VersionRecord,
+) []domain.StatusRow {
+	migrationsByVersion := make(map[string]domain.Migration, len(migrations))
+	for _, migration := range migrations {
+		migrationsByVersion[migration.Version] = migration
+	}
+
+	seenVersions := make(map[string]struct{}, len(records))
+	rows := make([]domain.StatusRow, 0, len(migrations)+len(records))
+
+	for _, record := range records {
+		migration, hasMigration := migrationsByVersion[record.Version]
+		seenVersions[record.Version] = struct{}{}
+
+		status := record.Status
+		name := record.Name
+
+		if !hasMigration {
+			status = domain.StatusOrphaned
+		} else {
+			name = migration.Name
+
+			if record.Status == domain.StatusApplied && migration.Checksum != record.Checksum {
+				status = domain.StatusChanged
+			}
+		}
+
+		rows = append(rows, domain.StatusRow{
+			Version:      record.Version,
+			Name:         name,
+			Status:       status,
+			UpdatedAt:    record.UpdatedAt,
+			DurationMS:   record.DurationMS,
+			ErrorMessage: record.ErrorMessage,
+		})
+	}
+
+	for _, migration := range migrations {
+		if _, ok := seenVersions[migration.Version]; ok {
+			continue
+		}
+
+		rows = append(rows, domain.StatusRow{
+			Version: migration.Version,
+			Name:    migration.Name,
+			Status:  domain.StatusPending,
+		})
+	}
+
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].Version < rows[j].Version
+	})
+
+	return rows
 }
 
 func releaseLock(release func(context.Context) error) error {
