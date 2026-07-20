@@ -8,8 +8,6 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
-const versionTableName = "holgut_schema_migrations"
-
 type Store struct {
 	db *sql.DB
 }
