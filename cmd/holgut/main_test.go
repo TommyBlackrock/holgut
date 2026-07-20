@@ -1,0 +1,262 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/generator"
+	"github.com/TommyBlackrock/holgut/pkg/holgut"
+)
+
+func TestRunWithoutArgsPrintsUsage(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := newTestApp(&stdout, &stderr).run(context.Background(), nil)
+	if code != exitUsage {
+		t.Fatalf("exit code = %d, want %d", code, exitUsage)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "Usage:") {
+		t.Fatalf("stderr = %q, want usage", stderr.String())
+	}
+}
+
+func TestRunCreateUsesGenerator(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	app := newTestApp(&stdout, &stderr)
+	app.createSQL = func(dir string, name string) (generator.MigrationFile, error) {
+		if dir != "./db/migrations" {
+			t.Fatalf("dir = %q, want ./db/migrations", dir)
+		}
+		if name != "add-users" {
+			t.Fatalf("name = %q, want add-users", name)
+		}
+
+		return generator.MigrationFile{
+			Path:    "db/migrations/20260720000000_add_users.sql",
+			Version: "20260720000000",
+			Name:    "add_users",
+		}, nil
+	}
+
+	code := app.run(context.Background(), []string{
+		"create",
+		"--dir", "./db/migrations",
+		"add-users",
+	})
+	if code != exitSuccess {
+		t.Fatalf("exit code = %d, want %d; stderr = %q", code, exitSuccess, stderr.String())
+	}
+	if stdout.String() != "created db/migrations/20260720000000_add_users.sql\n" {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunDBVersionPrintsBareVersion(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(_ context.Context, dsn string, opts holgut.Options) (migrator, error) {
+		if dsn != "postgres://db" {
+			t.Fatalf("dsn = %q, want postgres://db", dsn)
+		}
+		if opts.MigrationsDir != "./migrations" {
+			t.Fatalf("MigrationsDir = %q, want ./migrations", opts.MigrationsDir)
+		}
+
+		return &fakeMigrator{dbVersion: "20260720000000"}, nil
+	}
+
+	code := app.run(context.Background(), []string{"dbversion", "--dsn", "postgres://db"})
+	if code != exitSuccess {
+		t.Fatalf("exit code = %d, want %d; stderr = %q", code, exitSuccess, stderr.String())
+	}
+	if stdout.String() != "20260720000000\n" {
+		t.Fatalf("stdout = %q, want bare version", stdout.String())
+	}
+}
+
+func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(_ context.Context, dsn string, opts holgut.Options) (migrator, error) {
+		if dsn != "postgres://db" {
+			t.Fatalf("dsn = %q, want postgres://db", dsn)
+		}
+		if opts.MigrationsDir != "./custom" {
+			t.Fatalf("MigrationsDir = %q, want ./custom", opts.MigrationsDir)
+		}
+		if !opts.AllowNonUTF8 {
+			t.Fatal("AllowNonUTF8 = false, want true")
+		}
+
+		return &fakeMigrator{
+			upReport: holgut.Report{
+				Applied: []holgut.MigrationSummary{{
+					Version: "20260720000000",
+					Name:    "init_schema",
+				}},
+			},
+		}, nil
+	}
+
+	code := app.run(context.Background(), []string{
+		"up",
+		"--dsn", "postgres://db",
+		"--dir", "./custom",
+		"--validate-utf8=false",
+	})
+	if code != exitSuccess {
+		t.Fatalf("exit code = %d, want %d; stderr = %q", code, exitSuccess, stderr.String())
+	}
+	if stdout.String() != "applied 20260720000000 init_schema\n" {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunStatusFormatsUTC(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	location := time.FixedZone("ALMT", 6*60*60)
+	updatedAt := time.Date(2026, 7, 20, 12, 30, 0, 12, location)
+
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(context.Context, string, holgut.Options) (migrator, error) {
+		return &fakeMigrator{
+			statusRows: []holgut.StatusRow{{
+				Version:    "20260720000000",
+				Name:       "init_schema",
+				Status:     holgut.StatusApplied,
+				UpdatedAt:  updatedAt,
+				DurationMS: 42,
+			}},
+		}, nil
+	}
+
+	code := app.run(context.Background(), []string{"status", "--dsn", "postgres://db"})
+	if code != exitSuccess {
+		t.Fatalf("exit code = %d, want %d; stderr = %q", code, exitSuccess, stderr.String())
+	}
+
+	output := stdout.String()
+	if !strings.Contains(output, "UPDATED_AT") {
+		t.Fatalf("stdout = %q, want table header", output)
+	}
+	if !strings.Contains(output, "2026-07-20T06:30:00.000000012Z") {
+		t.Fatalf("stdout = %q, want UTC RFC3339Nano timestamp", output)
+	}
+}
+
+func TestRunMissingDSNReturnsUsageCode(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := newTestApp(&stdout, &stderr).run(context.Background(), []string{"up"})
+	if code != exitUsage {
+		t.Fatalf("exit code = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(stderr.String(), "missing dsn") {
+		t.Fatalf("stderr = %q, want missing dsn", stderr.String())
+	}
+}
+
+func TestRunOpenErrorReturnsExecutionCode(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(context.Context, string, holgut.Options) (migrator, error) {
+		return nil, errors.New("boom")
+	}
+
+	code := app.run(context.Background(), []string{"up", "--dsn", "postgres://db"})
+	if code != exitError {
+		t.Fatalf("exit code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr.String(), "open database: boom") {
+		t.Fatalf("stderr = %q, want open error", stderr.String())
+	}
+}
+
+func TestRunRejectsGoMigrationTypeForNow(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := newTestApp(&stdout, &stderr).run(context.Background(), []string{
+		"up",
+		"--dsn", "postgres://db",
+		"--type", "go",
+	})
+	if code != exitUsage {
+		t.Fatalf("exit code = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(stderr.String(), "go migrations are not implemented in CLI yet") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+func newTestApp(stdout *bytes.Buffer, stderr *bytes.Buffer) app {
+	testApp := newApp(stdout, stderr)
+	testApp.lookupEnv = func(string) (string, bool) {
+		return "", false
+	}
+	testApp.open = func(context.Context, string, holgut.Options) (migrator, error) {
+		return &fakeMigrator{}, nil
+	}
+	testApp.createSQL = func(string, string) (generator.MigrationFile, error) {
+		return generator.MigrationFile{}, errors.New("unexpected createSQL call")
+	}
+
+	return testApp
+}
+
+type fakeMigrator struct {
+	upReport     holgut.Report
+	downReport   holgut.Report
+	redoReport   holgut.Report
+	statusRows   []holgut.StatusRow
+	dbVersion    string
+	closeErr     error
+	upErr        error
+	downErr      error
+	redoErr      error
+	statusErr    error
+	dbVersionErr error
+}
+
+func (m *fakeMigrator) Up(context.Context) (holgut.Report, error) {
+	return m.upReport, m.upErr
+}
+
+func (m *fakeMigrator) Down(context.Context) (holgut.Report, error) {
+	return m.downReport, m.downErr
+}
+
+func (m *fakeMigrator) Redo(context.Context) (holgut.Report, error) {
+	return m.redoReport, m.redoErr
+}
+
+func (m *fakeMigrator) Status(context.Context) ([]holgut.StatusRow, error) {
+	return m.statusRows, m.statusErr
+}
+
+func (m *fakeMigrator) DBVersion(context.Context) (string, error) {
+	return m.dbVersion, m.dbVersionErr
+}
+
+func (m *fakeMigrator) Close() error {
+	return m.closeErr
+}
