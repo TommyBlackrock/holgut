@@ -43,22 +43,19 @@ These areas are planned as later modules, not as part of the first release.
 Build the CLI from source:
 
 ```bash
-go build -o ./bin/holgut ./cmd/holgut
+make build
 ```
 
 Run the test suite:
 
 ```bash
-go test ./...
+make test
 ```
 
 Run PostgreSQL integration tests:
 
 ```bash
-docker compose -f test/integration/compose.yaml up -d
-
-HOLGUT_TEST_POSTGRES_DSN='postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable' \
-  go test -v ./test/integration
+make test-integration
 ```
 
 ## Quick Start
@@ -314,7 +311,7 @@ All public status timestamps are formatted in UTC.
 Run all tests:
 
 ```bash
-go test ./...
+make test
 ```
 
 Run package tests repeatedly when changing planning or source-loading logic:
@@ -326,16 +323,13 @@ go test ./internal/source ./internal/engine ./pkg/holgut -count=10
 Run integration tests with PostgreSQL:
 
 ```bash
-docker compose -f test/integration/compose.yaml up -d
-
-HOLGUT_TEST_POSTGRES_DSN='postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable' \
-  go test -v ./test/integration
+make test-integration
 ```
 
 Build the CLI:
 
 ```bash
-go build -o ./bin/holgut ./cmd/holgut
+make build
 ```
 
 ## Project Layout

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Build CLI
+        run: go build -trimpath -o ./bin/holgut ./cmd/holgut
+
+  postgres-integration:
+    name: PostgreSQL integration
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: holgut
+          POSTGRES_USER: holgut
+          POSTGRES_PASSWORD: holgut
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd "pg_isready -U holgut -d holgut"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Run PostgreSQL integration tests
+        env:
+          HOLGUT_TEST_POSTGRES_DSN: postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable
+        run: go test -v ./test/integration -count=1
