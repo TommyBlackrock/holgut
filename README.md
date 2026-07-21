@@ -46,6 +46,12 @@ Build the CLI from source:
 make build
 ```
 
+Build the Docker image:
+
+```bash
+make docker-build
+```
+
 Run the test suite:
 
 ```bash
@@ -320,6 +326,12 @@ Run package tests repeatedly when changing planning or source-loading logic:
 go test ./internal/source ./internal/engine ./pkg/holgut -count=10
 ```
 
+Run race tests in the same mode used by CI:
+
+```bash
+make test-race
+```
+
 Run integration tests with PostgreSQL:
 
 ```bash
@@ -330,6 +342,12 @@ Build the CLI:
 
 ```bash
 make build
+```
+
+Build the Docker image:
+
+```bash
+make docker-build
 ```
 
 ## Project Layout
