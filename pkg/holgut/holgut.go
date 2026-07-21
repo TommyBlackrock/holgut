@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/TommyBlackrock/holgut/internal/adapter/postgres"
+	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/TommyBlackrock/holgut/internal/source"
 )
@@ -30,12 +31,42 @@ type Migrator struct {
 }
 
 func Open(ctx context.Context, dsn string, opts Options) (*Migrator, error) {
+	opts = opts.withDefaults()
+
+	return openWithSource(ctx, dsn, opts, source.NewSQL(opts.MigrationsDir, opts.AllowNonUTF8))
+}
+
+func New(db *sql.DB, opts Options) (*Migrator, error) {
+	opts = opts.withDefaults()
+
+	return newWithSource(db, opts, source.NewSQL(opts.MigrationsDir, opts.AllowNonUTF8))
+}
+
+func OpenWithGoMigrations(
+	ctx context.Context,
+	dsn string,
+	opts Options,
+	migrations []GoMigration,
+) (*Migrator, error) {
+	return openWithSource(ctx, dsn, opts, source.NewGo(internalGoMigrations(migrations)))
+}
+
+func NewWithGoMigrations(db *sql.DB, opts Options, migrations []GoMigration) (*Migrator, error) {
+	return newWithSource(db, opts, source.NewGo(internalGoMigrations(migrations)))
+}
+
+func openWithSource(
+	ctx context.Context,
+	dsn string,
+	opts Options,
+	migrationSource engine.Source,
+) (*Migrator, error) {
 	db, err := postgres.Open(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 
-	migrator, err := New(db, opts)
+	migrator, err := newWithSource(db, opts, migrationSource)
 	if err != nil {
 		if closeErr := db.Close(); closeErr != nil {
 			return nil, fmt.Errorf("create migrator: %w; additionally failed to close database: %v", err, closeErr)
@@ -49,14 +80,13 @@ func Open(ctx context.Context, dsn string, opts Options) (*Migrator, error) {
 	return migrator, nil
 }
 
-func New(db *sql.DB, opts Options) (*Migrator, error) {
+func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Migrator, error) {
 	if db == nil {
 		return nil, ErrNilDB
 	}
 
 	opts = opts.withDefaults()
 
-	migrationSource := source.NewSQL(opts.MigrationsDir, opts.AllowNonUTF8)
 	store := postgres.NewStore(db)
 	locker := postgres.NewLocker(db)
 	if opts.AdvisoryLockID != 0 {
@@ -66,6 +96,21 @@ func New(db *sql.DB, opts Options) (*Migrator, error) {
 	return &Migrator{
 		engine: engine.New(migrationSource, store, locker),
 	}, nil
+}
+
+func internalGoMigrations(migrations []GoMigration) []domain.GoMigration {
+	result := make([]domain.GoMigration, 0, len(migrations))
+
+	for _, migration := range migrations {
+		result = append(result, domain.GoMigration{
+			Version: migration.Version,
+			Name:    migration.Name,
+			Up:      domain.MigrationFunc(migration.Up),
+			Down:    domain.MigrationFunc(migration.Down),
+		})
+	}
+
+	return result
 }
 
 func (m *Migrator) Up(ctx context.Context) (Report, error) {

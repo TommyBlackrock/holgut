@@ -31,6 +31,28 @@ func TestNewBuildsMigratorWithDefaults(t *testing.T) {
 	}
 }
 
+func TestNewWithGoMigrationsBuildsMigrator(t *testing.T) {
+	migrator, err := NewWithGoMigrations(new(sql.DB), Options{}, []GoMigration{
+		{
+			Version: "20260701120000",
+			Name:    "create_users",
+			Up: func(context.Context, *sql.Tx) error {
+				return nil
+			},
+			Down: func(context.Context, *sql.Tx) error {
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWithGoMigrations() error = %v", err)
+	}
+
+	if migrator.engine == nil {
+		t.Fatal("engine is nil")
+	}
+}
+
 func TestOpenRejectsEmptyDSN(t *testing.T) {
 	_, err := Open(context.Background(), " ", Options{})
 	if !errors.Is(err, postgres.ErrEmptyDSN) {

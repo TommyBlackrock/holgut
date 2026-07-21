@@ -1,6 +1,10 @@
 package holgut
 
-import "time"
+import (
+	"context"
+	"database/sql"
+	"time"
+)
 
 type MigrationType string
 
@@ -9,7 +13,15 @@ const (
 	MigrationTypeGo  MigrationType = "go"
 )
 
-// Status describes a migration state reported by Holgut.
+type MigrationFunc func(ctx context.Context, tx *sql.Tx) error
+
+type GoMigration struct {
+	Version string
+	Name    string
+	Up      MigrationFunc
+	Down    MigrationFunc
+}
+
 type Status string
 
 const (
