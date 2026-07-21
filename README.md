@@ -1,0 +1,412 @@
+# Holgut
+
+Holgut is a database migration tool for Go projects.
+
+It provides versioned SQL migrations, compiled Go migrations, PostgreSQL advisory locking,
+checksum tracking, rollback support, status reporting, and a small command-line interface.
+
+Holgut is currently in early MVP development. The first supported database is PostgreSQL.
+
+## Status
+
+This repository is being built toward a minimal project release first, then toward a broader
+open source migration toolkit.
+
+Current scope:
+
+- PostgreSQL migrations.
+- Timestamped SQL migration files.
+- Explicit Go migrations through the Go API.
+- `up`, `down`, `redo`, `status`, `dbversion`, and `create` commands.
+- Advisory lock protection for migration runs.
+- Migration checksums.
+- UTF-8 validation for SQL migration files, enabled by default.
+- UTC timestamps in public status output.
+
+Out of scope for the MVP:
+
+- Dynamic loading of Go migrations through `plugin.Open`.
+- CDC, online data replication, and cutover orchestration.
+- Multi-database transfer pipelines.
+- MySQL, SQLite, ClickHouse, Cassandra, MongoDB, Elasticsearch, and Redis adapters.
+
+These areas are planned as later modules, not as part of the first release.
+
+## Requirements
+
+- Go 1.26.2 or newer, matching the version declared in `go.mod`.
+- PostgreSQL 16 is used by the integration test environment.
+- Docker is optional, but recommended for running integration tests locally.
+
+## Building
+
+Build the CLI from source:
+
+```bash
+go build -o ./bin/holgut ./cmd/holgut
+```
+
+Run the test suite:
+
+```bash
+go test ./...
+```
+
+Run PostgreSQL integration tests:
+
+```bash
+docker compose -f test/integration/compose.yaml up -d
+
+HOLGUT_TEST_POSTGRES_DSN='postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable' \
+  go test -v ./test/integration
+```
+
+## Quick Start
+
+Create a migration:
+
+```bash
+go run ./cmd/holgut create --dir ./migrations init_schema
+```
+
+This creates a timestamped file such as:
+
+```text
+migrations/20260701153000_init_schema.sql
+```
+
+Edit the migration:
+
+```sql
+-- +holgut Up
+CREATE TABLE users (
+    id bigint PRIMARY KEY,
+    email text NOT NULL UNIQUE
+);
+
+-- +holgut Down
+DROP TABLE users;
+```
+
+Apply migrations:
+
+```bash
+export DB_DSN='postgres://user:password@localhost:5432/app?sslmode=disable'
+
+go run ./cmd/holgut up --dsn "$DB_DSN" --dir ./migrations
+```
+
+Inspect migration status:
+
+```bash
+go run ./cmd/holgut status --dsn "$DB_DSN" --dir ./migrations
+```
+
+Print the current database version:
+
+```bash
+go run ./cmd/holgut dbversion --dsn "$DB_DSN" --dir ./migrations
+```
+
+Roll back the latest applied migration:
+
+```bash
+go run ./cmd/holgut down --dsn "$DB_DSN" --dir ./migrations
+```
+
+Re-run the latest migration:
+
+```bash
+go run ./cmd/holgut redo --dsn "$DB_DSN" --dir ./migrations
+```
+
+## SQL Migrations
+
+SQL migrations are stored as files with the following name format:
+
+```text
+<14-digit-version>_<name>.sql
+```
+
+Example:
+
+```text
+20260701153000_create_users.sql
+```
+
+Each SQL migration must contain exactly one `Up` section and one `Down` section:
+
+```sql
+-- +holgut Up
+SELECT 1;
+
+-- +holgut Down
+SELECT 1;
+```
+
+Holgut executes each SQL section as a whole migration body. It does not split SQL manually by
+semicolons, which avoids many parser edge cases around strings, functions, comments, and
+PostgreSQL procedural blocks.
+
+SQL migration files are validated as UTF-8 by default. This can be disabled when the raw file
+bytes must be accepted as-is:
+
+```bash
+go run ./cmd/holgut up --dsn "$DB_DSN" --dir ./migrations --validate-utf8=false
+```
+
+NUL bytes are always rejected.
+
+## Go Migrations
+
+Go migrations are supported through the public Go API.
+
+This mode is intended for projects that want migrations compiled together with the application or
+with a custom migration binary. Holgut does not load Go migrations dynamically in the MVP.
+
+Example:
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+
+	"github.com/TommyBlackrock/holgut/pkg/holgut"
+)
+
+func main() {
+	ctx := context.Background()
+
+	migrator, err := holgut.OpenWithGoMigrations(
+		ctx,
+		"postgres://user:password@localhost:5432/app?sslmode=disable",
+		holgut.Options{},
+		[]holgut.GoMigration{
+			{
+				Version: "20260701153000",
+				Name:    "create_users",
+				Up: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `
+CREATE TABLE users (
+    id bigint PRIMARY KEY,
+    email text NOT NULL UNIQUE
+);`)
+
+					return err
+				},
+				Down: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, "DROP TABLE users;")
+
+					return err
+				},
+			},
+		},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer migrator.Close()
+
+	if _, err := migrator.Up(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Go migrations run inside the same transaction and version-table flow as SQL migrations.
+
+## Configuration
+
+Holgut CLI configuration can be supplied with flags, a YAML file, or defaults.
+
+Precedence:
+
+```text
+flags > YAML config > defaults
+```
+
+Example `holgut.yaml`:
+
+```yaml
+dsn: $DB_DSN
+migrations_dir: ./migrations
+migrations_type: sql
+advisory_lock_timeout: 30s
+validate_utf8: true
+```
+
+Use it with:
+
+```bash
+go run ./cmd/holgut up --config ./holgut.yaml
+```
+
+The config file can also be selected with:
+
+```bash
+export HOLGUT_CONFIG=./holgut.yaml
+```
+
+Environment variables in string fields are expanded with `$VAR` syntax.
+
+## CLI Reference
+
+```text
+holgut create [flags] <name>
+holgut up [flags]
+holgut down [flags]
+holgut redo [flags]
+holgut status [flags]
+holgut dbversion [flags]
+```
+
+Common flags:
+
+```text
+--config <path>                 YAML config path
+--dsn <dsn>                     PostgreSQL DSN, required for DB commands
+--dir <path>                    migrations directory, default ./migrations
+--type <sql|go>                 migration type, default sql
+--validate-utf8=<true|false>    validate SQL migration files as UTF-8
+--advisory-lock-timeout <dur>   reserved for lock wait policy, default 30s
+```
+
+Exit codes:
+
+```text
+0   success
+1   execution error
+2   usage or configuration error
+```
+
+`dbversion` intentionally prints only the version string, followed by a newline. This makes it
+suitable for shell scripts.
+
+## Migration State
+
+Holgut stores migration state in the database in a service table named:
+
+```text
+holgut_schema_migrations
+```
+
+The state table tracks:
+
+- migration version;
+- migration name;
+- checksum;
+- status;
+- apply timestamp;
+- update timestamp;
+- duration;
+- last error message.
+
+The `status` command merges filesystem migrations and database records. It can report pending,
+applied, failed, rolled back, changed, and orphaned migrations.
+
+All public status timestamps are formatted in UTC.
+
+## Development
+
+Run all tests:
+
+```bash
+go test ./...
+```
+
+Run package tests repeatedly when changing planning or source-loading logic:
+
+```bash
+go test ./internal/source ./internal/engine ./pkg/holgut -count=10
+```
+
+Run integration tests with PostgreSQL:
+
+```bash
+docker compose -f test/integration/compose.yaml up -d
+
+HOLGUT_TEST_POSTGRES_DSN='postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable' \
+  go test -v ./test/integration
+```
+
+Build the CLI:
+
+```bash
+go build -o ./bin/holgut ./cmd/holgut
+```
+
+## Project Layout
+
+```text
+cmd/holgut                  CLI entry point
+internal/adapter/postgres   PostgreSQL store, lock, and driver integration
+internal/config             CLI configuration loader
+internal/domain             Core domain types
+internal/engine             Migration planning and execution engine
+internal/generator          Migration file generator
+internal/source             SQL and Go migration sources
+internal/sqlparser          SQL migration section parser
+pkg/holgut                  Public Go API
+test/integration            PostgreSQL integration tests
+```
+
+## Reliability Model
+
+Holgut keeps migration execution deliberately conservative:
+
+- one global advisory lock per migration run;
+- migration body and successful state write in the same transaction;
+- failed migrations recorded with error details;
+- checksum comparison for applied migrations;
+- out-of-order and orphaned migration guards;
+- UTC status timestamps;
+- no manual SQL statement splitting.
+
+This does not replace backup, restore validation, production rehearsals, or operational cutover
+planning. Those safety workflows are planned as later Holgut Safety features.
+
+## Roadmap
+
+The implementation roadmap is maintained in `ROADMAP.md`.
+
+Near-term MVP work:
+
+- complete project documentation;
+- add Makefile targets;
+- add CI checks;
+- add release build artifacts;
+- tighten CLI integration smoke tests.
+
+Later work:
+
+- safety checks and rehearsal mode;
+- backup and restore gates;
+- performance verification;
+- additional database adapters;
+- transfer and cutover modules outside the core migration engine.
+
+## Contributing
+
+Contributions are welcome after the initial MVP is stabilized.
+
+Before sending a change:
+
+- run `go test ./...`;
+- keep migration engine changes covered by focused unit tests;
+- add integration tests for behavior that depends on PostgreSQL;
+- keep public API changes small and documented;
+- discuss large feature proposals before implementation.
+
+## Security
+
+Do not open public issues for sensitive security problems in released versions.
+
+Until a dedicated security policy is added, report security concerns directly to the repository
+maintainer.
+
+## License
+
+See `LICENSE`.
