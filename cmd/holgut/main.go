@@ -80,7 +80,7 @@ func (a app) run(ctx context.Context, args []string) int {
 	case "up", "down", "redo", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
-		fmt.Fprintf(a.stderr, "unknown command %q\n", command)
+		writef(a.stderr, "unknown command %q\n", command)
 		a.printUsage()
 
 		return exitUsage
@@ -99,19 +99,19 @@ func (a app) runCreate(args []string) int {
 		LookupEnv: a.lookupEnv,
 	})
 	if err != nil {
-		fmt.Fprintf(a.stderr, "config error: %v\n", err)
+		writef(a.stderr, "config error: %v\n", err)
 
 		return exitUsage
 	}
 
 	if cfg.MigrationsType != config.MigrationTypeSQL {
-		fmt.Fprintln(a.stderr, "go migration templates are not implemented in CLI yet")
+		writeln(a.stderr, "go migration templates are not implemented in CLI yet")
 
 		return exitUsage
 	}
 
 	if len(rest) != 1 {
-		fmt.Fprintln(a.stderr, "usage error: create requires exactly one migration name")
+		writeln(a.stderr, "usage error: create requires exactly one migration name")
 		a.printUsage()
 
 		return exitUsage
@@ -119,12 +119,12 @@ func (a app) runCreate(args []string) int {
 
 	file, err := a.createSQL(cfg.MigrationsDir, rest[0])
 	if err != nil {
-		fmt.Fprintf(a.stderr, "create migration: %v\n", err)
+		writef(a.stderr, "create migration: %v\n", err)
 
 		return exitError
 	}
 
-	fmt.Fprintf(a.stdout, "created %s\n", file.Path)
+	writef(a.stdout, "created %s\n", file.Path)
 
 	return exitSuccess
 }
@@ -142,20 +142,20 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		LookupEnv:  a.lookupEnv,
 	})
 	if err != nil {
-		fmt.Fprintf(a.stderr, "config error: %v\n", err)
+		writef(a.stderr, "config error: %v\n", err)
 
 		return exitUsage
 	}
 
 	if len(rest) != 0 {
-		fmt.Fprintf(a.stderr, "usage error: %s does not accept positional arguments\n", command)
+		writef(a.stderr, "usage error: %s does not accept positional arguments\n", command)
 		a.printUsage()
 
 		return exitUsage
 	}
 
 	if cfg.MigrationsType != config.MigrationTypeSQL {
-		fmt.Fprintln(a.stderr, "go migrations are not implemented in CLI yet")
+		writeln(a.stderr, "go migrations are not implemented in CLI yet")
 
 		return exitUsage
 	}
@@ -165,14 +165,14 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		AllowNonUTF8:  !cfg.ValidateUTF8,
 	})
 	if err != nil {
-		fmt.Fprintf(a.stderr, "open database: %v\n", err)
+		writef(a.stderr, "open database: %v\n", err)
 
 		return exitError
 	}
 
 	code := a.executeDatabaseCommand(ctx, command, m)
 	if err := m.Close(); err != nil && code == exitSuccess {
-		fmt.Fprintf(a.stderr, "close database: %v\n", err)
+		writef(a.stderr, "close database: %v\n", err)
 
 		return exitError
 	}
@@ -197,13 +197,13 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 	case "status":
 		rows, err := m.Status(ctx)
 		if err != nil {
-			fmt.Fprintf(a.stderr, "status failed: %v\n", err)
+			writef(a.stderr, "status failed: %v\n", err)
 
 			return exitError
 		}
 
 		if err := a.printStatus(rows); err != nil {
-			fmt.Fprintf(a.stderr, "print status: %v\n", err)
+			writef(a.stderr, "print status: %v\n", err)
 
 			return exitError
 		}
@@ -212,16 +212,16 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 	case "dbversion":
 		version, err := m.DBVersion(ctx)
 		if err != nil {
-			fmt.Fprintf(a.stderr, "dbversion failed: %v\n", err)
+			writef(a.stderr, "dbversion failed: %v\n", err)
 
 			return exitError
 		}
 
-		fmt.Fprintln(a.stdout, version)
+		writeln(a.stdout, version)
 
 		return exitSuccess
 	default:
-		fmt.Fprintf(a.stderr, "unknown database command %q\n", command)
+		writef(a.stderr, "unknown database command %q\n", command)
 
 		return exitUsage
 	}
@@ -229,20 +229,20 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 
 func (a app) printReport(command string, report holgut.Report, err error) int {
 	if err != nil {
-		fmt.Fprintf(a.stderr, "%s failed: %v\n", command, err)
+		writef(a.stderr, "%s failed: %v\n", command, err)
 
 		return exitError
 	}
 
 	for _, migration := range report.Applied {
-		fmt.Fprintf(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
+		writef(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
 	}
 	for _, migration := range report.RolledBack {
-		fmt.Fprintf(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
+		writef(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
 	}
 
 	if len(report.Applied) == 0 && len(report.RolledBack) == 0 {
-		fmt.Fprintln(a.stdout, "no migrations")
+		writeln(a.stdout, "no migrations")
 	}
 
 	return exitSuccess
@@ -251,9 +251,12 @@ func (a app) printReport(command string, report holgut.Report, err error) int {
 func (a app) printStatus(rows []holgut.StatusRow) error {
 	writer := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 
-	fmt.Fprintln(writer, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tDURATION_MS\tERROR")
+	if _, err := fmt.Fprintln(writer, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tDURATION_MS\tERROR"); err != nil {
+		return err
+	}
+
 	for _, row := range rows {
-		fmt.Fprintf(
+		if _, err := fmt.Fprintf(
 			writer,
 			"%s\t%s\t%s\t%s\t%d\t%s\n",
 			row.Version,
@@ -262,14 +265,16 @@ func (a app) printStatus(rows []holgut.StatusRow) error {
 			formatUTC(row.UpdatedAt),
 			row.DurationMS,
 			row.ErrorMessage,
-		)
+		); err != nil {
+			return err
+		}
 	}
 
 	return writer.Flush()
 }
 
 func (a app) printUsage() {
-	fmt.Fprintln(a.stderr, `Usage:
+	writeln(a.stderr, `Usage:
   holgut create [flags] <name>
   holgut up [flags]
   holgut down [flags]
@@ -284,6 +289,14 @@ Flags:
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
   --advisory-lock-timeout <dur>   reserved for lock wait policy, default 30s`)
+}
+
+func writef(writer io.Writer, format string, args ...any) {
+	_, _ = fmt.Fprintf(writer, format, args...)
+}
+
+func writeln(writer io.Writer, args ...any) {
+	_, _ = fmt.Fprintln(writer, args...)
 }
 
 func formatUTC(value time.Time) string {

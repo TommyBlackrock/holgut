@@ -86,14 +86,16 @@ WHERE status = 'applied';
 	return version, nil
 }
 
-func (s *Store) queryVersionRecords(ctx context.Context, query string) ([]domain.VersionRecord, error) {
+func (s *Store) queryVersionRecords(ctx context.Context, query string) (records []domain.VersionRecord, err error) {
 	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var records []domain.VersionRecord
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close version rows: %w", closeErr)
+		}
+	}()
 
 	for rows.Next() {
 		record, err := scanVersionRecord(rows)
