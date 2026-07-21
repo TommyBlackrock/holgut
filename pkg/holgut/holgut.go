@@ -69,7 +69,7 @@ func openWithSource(
 	migrator, err := newWithSource(db, opts, migrationSource)
 	if err != nil {
 		if closeErr := db.Close(); closeErr != nil {
-			return nil, fmt.Errorf("create migrator: %w; additionally failed to close database: %v", err, closeErr)
+			return nil, fmt.Errorf("create migrator: %w; additionally failed to close database: %w", err, closeErr)
 		}
 
 		return nil, fmt.Errorf("create migrator: %w", err)

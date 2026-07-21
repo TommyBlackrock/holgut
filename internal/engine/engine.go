@@ -78,7 +78,7 @@ func (e *Engine) Up(ctx context.Context) (report Report, err error) {
 
 			if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 				return report, fmt.Errorf(
-					"migration %s failed: %w; additionally failed to mark migration failed: %v",
+					"migration %s failed: %w; additionally failed to mark migration failed: %w",
 					migration.Version,
 					err,
 					markErr,
@@ -140,7 +140,7 @@ func (e *Engine) Down(ctx context.Context) (report Report, err error) {
 
 		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 			return report, fmt.Errorf(
-				"rollback migration %s failed: %w; additionally failed to mark migration failed: %v",
+				"rollback migration %s failed: %w; additionally failed to mark migration failed: %w",
 				migration.Version,
 				err,
 				markErr,
@@ -201,7 +201,7 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 
 		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 			return report, fmt.Errorf(
-				"redo down migration %s failed: %w; additionally failed to mark migration failed: %v",
+				"redo down migration %s failed: %w; additionally failed to mark migration failed: %w",
 				migration.Version,
 				err,
 				markErr,
@@ -227,7 +227,7 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 
 		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 			return report, fmt.Errorf(
-				"redo up migration %s failed: %w; additionally failed to mark migration failed: %v",
+				"redo up migration %s failed: %w; additionally failed to mark migration failed: %w",
 				migration.Version,
 				err,
 				markErr,

@@ -42,7 +42,7 @@ func (l *Locker) Acquire(ctx context.Context) (func(context.Context) error, erro
 
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1);`, l.key); err != nil {
 		if closeErr := conn.Close(); closeErr != nil {
-			return nil, fmt.Errorf("acquire advisory lock: %w; additionally failed to close lock connection: %v", err, closeErr)
+			return nil, fmt.Errorf("acquire advisory lock: %w; additionally failed to close lock connection: %w", err, closeErr)
 		}
 
 		return nil, fmt.Errorf("acquire advisory lock: %w", err)

@@ -22,7 +22,7 @@ func Open(ctx context.Context, dsn string) (*sql.DB, error) {
 	db := stdlib.OpenDB(config)
 	if err := db.PingContext(ctx); err != nil {
 		if closeErr := db.Close(); closeErr != nil {
-			return nil, fmt.Errorf("ping postgres: %w; additionally failed to close database: %v", err, closeErr)
+			return nil, fmt.Errorf("ping postgres: %w; additionally failed to close database: %w", err, closeErr)
 		}
 
 		return nil, fmt.Errorf("ping postgres: %w", err)
