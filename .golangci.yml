@@ -1,27 +1,27 @@
-run:
-  timeout: 5m
-  tests: true
-  modules-download-mode: readonly
+version: "2"
 
 linters:
-  disable-all: true
+  default: none
   enable:
     - bodyclose
     - errcheck
     - errorlint
-    - gofmt
     - govet
     - ineffassign
     - misspell
     - sqlclosecheck
     - staticcheck
     - unused
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
 
-linters-settings:
-  errcheck:
-    check-type-assertions: true
-    check-blank: false
+formatters:
+  enable:
+    - gofmt
 
-issues:
-  max-issues-per-linter: 0
-  max-same-issues: 0
+run:
+  timeout: 5m
+  tests: true
+  modules-download-mode: readonly

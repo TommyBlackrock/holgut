@@ -3,6 +3,7 @@ DOCKER_COMPOSE ?= docker compose
 
 BIN_DIR ?= bin
 BINARY_NAME ?= holgut
+IMAGE_NAME ?= holgut
 POSTGRES_DSN ?= postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable
 
 INTEGRATION_COMPOSE := test/integration/compose.yaml
@@ -21,7 +22,7 @@ test:
 
 .PHONY: test-race
 test-race:
-	$(GO) test -race ./...
+	$(GO) test -race -count=100 ./...
 
 .PHONY: test-integration
 test-integration: integration-up
@@ -47,14 +48,23 @@ integration-down:
 
 .PHONY: lint
 lint:
-	@if command -v golangci-lint >/dev/null 2>&1; then \
+	@if [ -x ./$(BIN_DIR)/golangci-lint ] && ./$(BIN_DIR)/golangci-lint version | grep -Eq 'version v?2\.'; then \
+		./$(BIN_DIR)/golangci-lint run ./...; \
+	elif command -v golangci-lint >/dev/null 2>&1 && golangci-lint version | grep -Eq 'version v?2\.'; then \
 		golangci-lint run ./...; \
 	else \
-		echo "golangci-lint is not installed; skipping lint"; \
+		echo "golangci-lint v2 is not installed; installing latest into ./$(BIN_DIR)"; \
+		mkdir -p ./$(BIN_DIR); \
+		GOBIN="$$(pwd)/$(BIN_DIR)" $(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest; \
+		./$(BIN_DIR)/golangci-lint run ./...; \
 	fi
 
+.PHONY: docker-build
+docker-build:
+	docker build -t $(IMAGE_NAME):local .
+
 .PHONY: ci
-ci: test build
+ci: lint test-race build docker-build
 
 .PHONY: ci-integration
-ci-integration: test build test-integration
+ci-integration: ci test-integration
