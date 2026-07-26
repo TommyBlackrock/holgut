@@ -1,0 +1,271 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	// DefaultMigrationsDir is used when neither flags nor YAML set a migrations path.
+	DefaultMigrationsDir = "./migrations"
+
+	// DefaultAdvisoryLockTimeout is reserved for the CLI lock-wait policy.
+	DefaultAdvisoryLockTimeout = 30 * time.Second
+
+	// EnvConfigPath points Holgut CLI to a YAML config file.
+	EnvConfigPath = "HOLGUT_CONFIG"
+)
+
+// MigrationType selects which migration source family should be used by CLI commands.
+type MigrationType string
+
+const (
+	// MigrationTypeSQL selects timestamped .sql migration files.
+	MigrationTypeSQL MigrationType = "sql"
+
+	// MigrationTypeGo selects compiled Go migrations.
+	MigrationTypeGo MigrationType = "go"
+)
+
+var (
+	// ErrInvalidMigrationType means config requested an unsupported migration type.
+	ErrInvalidMigrationType = errors.New("invalid migration type")
+
+	// ErrMissingDSN means a command requiring a database DSN did not receive one.
+	ErrMissingDSN = errors.New("missing dsn")
+)
+
+// Config is the fully merged Holgut CLI configuration.
+type Config struct {
+	DSN                 string
+	MigrationsDir       string
+	MigrationsType      MigrationType
+	ConfigPath          string
+	AdvisoryLockTimeout time.Duration
+	ValidateUTF8        bool
+}
+
+// LoadOptions controls how Config is loaded.
+type LoadOptions struct {
+	Args       []string
+	RequireDSN bool
+	LookupEnv  func(string) (string, bool)
+}
+
+type fileConfig struct {
+	DSN                 *string `yaml:"dsn"`
+	MigrationsDir       *string `yaml:"migrations_dir"`
+	MigrationsType      *string `yaml:"migrations_type"`
+	AdvisoryLockTimeout *string `yaml:"advisory_lock_timeout"`
+	ValidateUTF8        *bool   `yaml:"validate_utf8"`
+}
+
+type flagValues struct {
+	dsn                 *string
+	migrationsDir       *string
+	configPath          *string
+	migrationsType      *string
+	advisoryLockTimeout *string
+	validateUTF8        *bool
+	visited             map[string]struct{}
+}
+
+// Load merges defaults, YAML config, environment expansion and command-line flags.
+func Load(opts LoadOptions) (Config, []string, error) {
+	lookupEnv := opts.LookupEnv
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+
+	values, rest, err := parseFlags(opts.Args)
+	if err != nil {
+		return Config{}, nil, err
+	}
+
+	cfg := defaultConfig()
+	cfg.ConfigPath = configPath(values, lookupEnv)
+	if cfg.ConfigPath != "" {
+		if err := applyFileConfig(&cfg, cfg.ConfigPath, lookupEnv); err != nil {
+			return Config{}, nil, err
+		}
+	}
+
+	if err := applyFlagValues(&cfg, values, lookupEnv); err != nil {
+		return Config{}, nil, err
+	}
+
+	if err := validate(cfg, opts.RequireDSN); err != nil {
+		return Config{}, nil, err
+	}
+
+	return cfg, rest, nil
+}
+
+func defaultConfig() Config {
+	return Config{
+		MigrationsDir:       DefaultMigrationsDir,
+		MigrationsType:      MigrationTypeSQL,
+		AdvisoryLockTimeout: DefaultAdvisoryLockTimeout,
+		ValidateUTF8:        true,
+	}
+}
+
+func parseFlags(args []string) (flagValues, []string, error) {
+	values := flagValues{
+		visited: make(map[string]struct{}),
+	}
+
+	fs := flag.NewFlagSet("holgut", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	values.dsn = fs.String("dsn", "", "database connection string")
+	values.migrationsDir = fs.String("dir", "", "migrations directory")
+	values.configPath = fs.String("config", "", "YAML config path")
+	values.migrationsType = fs.String("type", "", "migration type: sql or go")
+	values.advisoryLockTimeout = fs.String("advisory-lock-timeout", "", "advisory lock wait timeout")
+	values.validateUTF8 = fs.Bool("validate-utf8", true, "validate SQL migration files as UTF-8")
+
+	if err := fs.Parse(args); err != nil {
+		return flagValues{}, nil, fmt.Errorf("parse flags: %w", err)
+	}
+
+	fs.Visit(func(f *flag.Flag) {
+		values.visited[f.Name] = struct{}{}
+	})
+
+	return values, fs.Args(), nil
+}
+
+func configPath(values flagValues, lookupEnv func(string) (string, bool)) string {
+	if wasSet(values.visited, "config") {
+		return expand(strings.TrimSpace(*values.configPath), lookupEnv)
+	}
+
+	value, ok := lookupEnv(EnvConfigPath)
+	if !ok {
+		return ""
+	}
+
+	return expand(strings.TrimSpace(value), lookupEnv)
+}
+
+func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, bool)) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read config %q: %w", path, err)
+	}
+
+	var fileCfg fileConfig
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&fileCfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		return fmt.Errorf("decode config %q: %w", path, err)
+	}
+
+	if fileCfg.DSN != nil {
+		cfg.DSN = expand(strings.TrimSpace(*fileCfg.DSN), lookupEnv)
+	}
+	if fileCfg.MigrationsDir != nil {
+		cfg.MigrationsDir = expand(strings.TrimSpace(*fileCfg.MigrationsDir), lookupEnv)
+	}
+	if fileCfg.MigrationsType != nil {
+		cfg.MigrationsType = normalizeMigrationType(expand(*fileCfg.MigrationsType, lookupEnv))
+	}
+	if fileCfg.AdvisoryLockTimeout != nil {
+		timeout, err := parseDuration(expand(*fileCfg.AdvisoryLockTimeout, lookupEnv))
+		if err != nil {
+			return fmt.Errorf("parse advisory_lock_timeout: %w", err)
+		}
+
+		cfg.AdvisoryLockTimeout = timeout
+	}
+	if fileCfg.ValidateUTF8 != nil {
+		cfg.ValidateUTF8 = *fileCfg.ValidateUTF8
+	}
+
+	return nil
+}
+
+func applyFlagValues(cfg *Config, values flagValues, lookupEnv func(string) (string, bool)) error {
+	if wasSet(values.visited, "dsn") {
+		cfg.DSN = expand(strings.TrimSpace(*values.dsn), lookupEnv)
+	}
+	if wasSet(values.visited, "dir") {
+		cfg.MigrationsDir = expand(strings.TrimSpace(*values.migrationsDir), lookupEnv)
+	}
+	if wasSet(values.visited, "type") {
+		cfg.MigrationsType = normalizeMigrationType(expand(*values.migrationsType, lookupEnv))
+	}
+	if wasSet(values.visited, "advisory-lock-timeout") {
+		timeout, err := parseDuration(expand(*values.advisoryLockTimeout, lookupEnv))
+		if err != nil {
+			return fmt.Errorf("parse advisory-lock-timeout: %w", err)
+		}
+
+		cfg.AdvisoryLockTimeout = timeout
+	}
+	if wasSet(values.visited, "validate-utf8") {
+		cfg.ValidateUTF8 = *values.validateUTF8
+	}
+
+	return nil
+}
+
+func validate(cfg Config, requireDSN bool) error {
+	switch cfg.MigrationsType {
+	case MigrationTypeSQL, MigrationTypeGo:
+	default:
+		return fmt.Errorf("%w: %q", ErrInvalidMigrationType, cfg.MigrationsType)
+	}
+
+	if requireDSN && strings.TrimSpace(cfg.DSN) == "" {
+		return ErrMissingDSN
+	}
+
+	return nil
+}
+
+func parseDuration(value string) (time.Duration, error) {
+	duration, err := time.ParseDuration(strings.TrimSpace(value))
+	if err != nil {
+		return 0, err
+	}
+	if duration <= 0 {
+		return 0, errors.New("duration must be positive")
+	}
+
+	return duration, nil
+}
+
+func normalizeMigrationType(value string) MigrationType {
+	return MigrationType(strings.ToLower(strings.TrimSpace(value)))
+}
+
+func wasSet(visited map[string]struct{}, name string) bool {
+	_, ok := visited[name]
+
+	return ok
+}
+
+func expand(value string, lookupEnv func(string) (string, bool)) string {
+	return os.Expand(value, func(key string) string {
+		result, ok := lookupEnv(key)
+		if !ok {
+			return ""
+		}
+
+		return result
+	})
+}

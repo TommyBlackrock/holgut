@@ -1,3 +1,322 @@
 package main
 
-func main() {}
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"text/tabwriter"
+	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/config"
+	"github.com/TommyBlackrock/holgut/internal/generator"
+	"github.com/TommyBlackrock/holgut/pkg/holgut"
+)
+
+const (
+	exitSuccess = 0
+	exitError   = 1
+	exitUsage   = 2
+)
+
+type migrator interface {
+	Up(context.Context) (holgut.Report, error)
+	Down(context.Context) (holgut.Report, error)
+	Redo(context.Context) (holgut.Report, error)
+	Status(context.Context) ([]holgut.StatusRow, error)
+	DBVersion(context.Context) (string, error)
+	Close() error
+}
+
+type openFunc func(context.Context, string, holgut.Options) (migrator, error)
+
+type createSQLFunc func(string, string) (generator.MigrationFile, error)
+
+type app struct {
+	stdout    io.Writer
+	stderr    io.Writer
+	lookupEnv func(string) (string, bool)
+	open      openFunc
+	createSQL createSQLFunc
+}
+
+func main() {
+	os.Exit(newApp(os.Stdout, os.Stderr).run(context.Background(), os.Args[1:]))
+}
+
+func newApp(stdout io.Writer, stderr io.Writer) app {
+	return app{
+		stdout:    stdout,
+		stderr:    stderr,
+		lookupEnv: os.LookupEnv,
+		open: func(ctx context.Context, dsn string, opts holgut.Options) (migrator, error) {
+			return holgut.Open(ctx, dsn, opts)
+		},
+		createSQL: func(dir string, name string) (generator.MigrationFile, error) {
+			return generator.New(dir, nil).CreateSQL(name)
+		},
+	}
+}
+
+func (a app) run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		a.printUsage()
+
+		return exitUsage
+	}
+
+	command := args[0]
+	commandArgs := args[1:]
+
+	if isHelp(command) {
+		a.printUsage()
+
+		return exitSuccess
+	}
+
+	switch command {
+	case "create":
+		return a.runCreate(commandArgs)
+	case "up", "down", "redo", "status", "dbversion":
+		return a.runDatabaseCommand(ctx, command, commandArgs)
+	default:
+		writef(a.stderr, "unknown command %q\n", command)
+		a.printUsage()
+
+		return exitUsage
+	}
+}
+
+func (a app) runCreate(args []string) int {
+	if hasHelp(args) {
+		a.printUsage()
+
+		return exitSuccess
+	}
+
+	cfg, rest, err := config.Load(config.LoadOptions{
+		Args:      args,
+		LookupEnv: a.lookupEnv,
+	})
+	if err != nil {
+		writef(a.stderr, "config error: %v\n", err)
+
+		return exitUsage
+	}
+
+	if cfg.MigrationsType != config.MigrationTypeSQL {
+		writeln(a.stderr, "go migration templates are not implemented in CLI yet")
+
+		return exitUsage
+	}
+
+	if len(rest) != 1 {
+		writeln(a.stderr, "usage error: create requires exactly one migration name")
+		a.printUsage()
+
+		return exitUsage
+	}
+
+	file, err := a.createSQL(cfg.MigrationsDir, rest[0])
+	if err != nil {
+		writef(a.stderr, "create migration: %v\n", err)
+
+		return exitError
+	}
+
+	writef(a.stdout, "created %s\n", file.Path)
+
+	return exitSuccess
+}
+
+func (a app) runDatabaseCommand(ctx context.Context, command string, args []string) int {
+	if hasHelp(args) {
+		a.printUsage()
+
+		return exitSuccess
+	}
+
+	cfg, rest, err := config.Load(config.LoadOptions{
+		Args:       args,
+		RequireDSN: true,
+		LookupEnv:  a.lookupEnv,
+	})
+	if err != nil {
+		writef(a.stderr, "config error: %v\n", err)
+
+		return exitUsage
+	}
+
+	if len(rest) != 0 {
+		writef(a.stderr, "usage error: %s does not accept positional arguments\n", command)
+		a.printUsage()
+
+		return exitUsage
+	}
+
+	if cfg.MigrationsType != config.MigrationTypeSQL {
+		writeln(a.stderr, "go migrations are not implemented in CLI yet")
+
+		return exitUsage
+	}
+
+	m, err := a.open(ctx, cfg.DSN, holgut.Options{
+		MigrationsDir: cfg.MigrationsDir,
+		AllowNonUTF8:  !cfg.ValidateUTF8,
+	})
+	if err != nil {
+		writef(a.stderr, "open database: %v\n", err)
+
+		return exitError
+	}
+
+	code := a.executeDatabaseCommand(ctx, command, m)
+	if err := m.Close(); err != nil && code == exitSuccess {
+		writef(a.stderr, "close database: %v\n", err)
+
+		return exitError
+	}
+
+	return code
+}
+
+func (a app) executeDatabaseCommand(ctx context.Context, command string, m migrator) int {
+	switch command {
+	case "up":
+		report, err := m.Up(ctx)
+
+		return a.printReport("up", report, err)
+	case "down":
+		report, err := m.Down(ctx)
+
+		return a.printReport("down", report, err)
+	case "redo":
+		report, err := m.Redo(ctx)
+
+		return a.printReport("redo", report, err)
+	case "status":
+		rows, err := m.Status(ctx)
+		if err != nil {
+			writef(a.stderr, "status failed: %v\n", err)
+
+			return exitError
+		}
+
+		if err := a.printStatus(rows); err != nil {
+			writef(a.stderr, "print status: %v\n", err)
+
+			return exitError
+		}
+
+		return exitSuccess
+	case "dbversion":
+		version, err := m.DBVersion(ctx)
+		if err != nil {
+			writef(a.stderr, "dbversion failed: %v\n", err)
+
+			return exitError
+		}
+
+		writeln(a.stdout, version)
+
+		return exitSuccess
+	default:
+		writef(a.stderr, "unknown database command %q\n", command)
+
+		return exitUsage
+	}
+}
+
+func (a app) printReport(command string, report holgut.Report, err error) int {
+	if err != nil {
+		writef(a.stderr, "%s failed: %v\n", command, err)
+
+		return exitError
+	}
+
+	for _, migration := range report.Applied {
+		writef(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
+	}
+	for _, migration := range report.RolledBack {
+		writef(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
+	}
+
+	if len(report.Applied) == 0 && len(report.RolledBack) == 0 {
+		writeln(a.stdout, "no migrations")
+	}
+
+	return exitSuccess
+}
+
+func (a app) printStatus(rows []holgut.StatusRow) error {
+	writer := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+
+	if _, err := fmt.Fprintln(writer, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tDURATION_MS\tERROR"); err != nil {
+		return err
+	}
+
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(
+			writer,
+			"%s\t%s\t%s\t%s\t%d\t%s\n",
+			row.Version,
+			row.Name,
+			row.Status,
+			formatUTC(row.UpdatedAt),
+			row.DurationMS,
+			row.ErrorMessage,
+		); err != nil {
+			return err
+		}
+	}
+
+	return writer.Flush()
+}
+
+func (a app) printUsage() {
+	writeln(a.stderr, `Usage:
+  holgut create [flags] <name>
+  holgut up [flags]
+  holgut down [flags]
+  holgut redo [flags]
+  holgut status [flags]
+  holgut dbversion [flags]
+
+Flags:
+  --config <path>                 YAML config path
+  --dsn <dsn>                     PostgreSQL DSN, required for DB commands
+  --dir <path>                    migrations directory, default ./migrations
+  --type <sql|go>                 migration type, default sql
+  --validate-utf8=<true|false>    validate SQL migration files as UTF-8
+  --advisory-lock-timeout <dur>   reserved for lock wait policy, default 30s`)
+}
+
+func writef(writer io.Writer, format string, args ...any) {
+	_, _ = fmt.Fprintf(writer, format, args...)
+}
+
+func writeln(writer io.Writer, args ...any) {
+	_, _ = fmt.Fprintln(writer, args...)
+}
+
+func formatUTC(value time.Time) string {
+	if value.IsZero() {
+		return "-"
+	}
+
+	return value.UTC().Format(time.RFC3339Nano)
+}
+
+func isHelp(value string) bool {
+	return value == "help" || value == "-h" || value == "--help"
+}
+
+func hasHelp(args []string) bool {
+	for _, arg := range args {
+		if isHelp(arg) {
+			return true
+		}
+	}
+
+	return false
+}
