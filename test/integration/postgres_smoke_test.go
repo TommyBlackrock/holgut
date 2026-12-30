@@ -90,12 +90,18 @@ func TestPostgresSmokeUpDownDBVersion(t *testing.T) {
 
 func openTestDB(ctx context.Context, t *testing.T, dsn string) *sql.DB {
 	t.Helper()
+	return openTracedDB(ctx, t, dsn, nil)
+}
+
+func openTracedDB(ctx context.Context, t *testing.T, dsn string, tracer pgx.QueryTracer) *sql.DB {
+	t.Helper()
 
 	config, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		t.Fatalf("parse postgres dsn: %v", err)
 	}
 	config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	config.Tracer = tracer
 
 	db := stdlib.OpenDB(*config)
 	if err := db.PingContext(ctx); err != nil {
@@ -128,6 +134,14 @@ func createSchema(ctx context.Context, t *testing.T, db *sql.DB, schema string) 
 			t.Fatalf("drop schema %q: %v", schema, err)
 		}
 	})
+}
+
+func writeSQL(t *testing.T, dir, version, up, down string) {
+	t.Helper()
+	body := "-- +holgut Up\n" + up + "\n-- +holgut Down\n" + down + "\n"
+	if err := os.WriteFile(filepath.Join(dir, version+"_test.sql"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func writeMigration(t *testing.T, dir string) {

@@ -118,5 +118,6 @@ jobs:
 
       - name: Run PostgreSQL integration tests
         env:
+          TZ: America/New_York
           HOLGUT_TEST_POSTGRES_DSN: postgres://holgut:holgut@localhost:15432/holgut?sslmode=disable
         run: go test -v ./test/integration -count=1
