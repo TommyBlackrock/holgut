@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -31,31 +32,54 @@ func New(source Source, store Store, locker Locker) *Engine {
 	}
 }
 
-func (e *Engine) Up(ctx context.Context) (report Report, err error) {
+func (e *Engine) Up(ctx context.Context) (Report, error) {
+	return e.runLocked(ctx, up)
+}
+
+func (e *Engine) Down(ctx context.Context) (Report, error) {
+	return e.runLocked(ctx, down)
+}
+
+func (e *Engine) Redo(ctx context.Context) (Report, error) {
+	return e.runLocked(ctx, redo)
+}
+
+func (e *Engine) runLocked(
+	ctx context.Context,
+	run func(context.Context, Store, []domain.Migration, []domain.VersionRecord) (Report, error),
+) (report Report, err error) {
 	migrations, err := e.source.All(ctx)
 	if err != nil {
 		return report, fmt.Errorf("load migrations: %w", err)
 	}
 
-	release, err := e.locker.Acquire(ctx)
+	store, release, err := e.locker.Acquire(ctx)
 	if err != nil {
 		return report, fmt.Errorf("acquire migration lock: %w", err)
 	}
 	defer func() {
-		if releaseErr := releaseLock(release); releaseErr != nil && err == nil {
-			err = releaseErr
+		if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+			err = errors.Join(err, ctx.Err())
+		}
+		if releaseErr := releaseLock(release); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
 		}
 	}()
 
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
+	if err := store.EnsureVersionTable(ctx); err != nil {
 		return report, fmt.Errorf("ensure version table: %w", err)
 	}
 
-	applied, err := e.store.AppliedVersions(ctx)
+	applied, err := store.AppliedVersions(ctx)
 	if err != nil {
 		return report, fmt.Errorf("list applied migrations: %w", err)
 	}
 
+	return run(ctx, store, migrations, applied)
+}
+
+func up(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
+	var report Report
 	pending, err := planUp(migrations, applied)
 	if err != nil {
 		return report, fmt.Errorf("plan migrations: %w", err)
@@ -66,7 +90,7 @@ func (e *Engine) Up(ctx context.Context) (report Report, err error) {
 	for _, migration := range pending {
 		startedAt := time.Now()
 
-		err := e.store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+		err := store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
 			if err := tx.ExecMigration(ctx, migration, domain.DirectionUp); err != nil {
 				return err
 			}
@@ -76,7 +100,7 @@ func (e *Engine) Up(ctx context.Context) (report Report, err error) {
 		if err != nil {
 			duration := time.Since(startedAt)
 
-			if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
+			if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 				return report, fmt.Errorf(
 					"migration %s failed: %w; additionally failed to mark migration failed: %w",
 					migration.Version,
@@ -94,31 +118,8 @@ func (e *Engine) Up(ctx context.Context) (report Report, err error) {
 	return report, nil
 }
 
-func (e *Engine) Down(ctx context.Context) (report Report, err error) {
-	migrations, err := e.source.All(ctx)
-	if err != nil {
-		return report, fmt.Errorf("load migrations: %w", err)
-	}
-
-	release, err := e.locker.Acquire(ctx)
-	if err != nil {
-		return report, fmt.Errorf("acquire migration lock: %w", err)
-	}
-	defer func() {
-		if releaseErr := releaseLock(release); releaseErr != nil && err == nil {
-			err = releaseErr
-		}
-	}()
-
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
-		return report, fmt.Errorf("ensure version table: %w", err)
-	}
-
-	applied, err := e.store.AppliedVersions(ctx)
-	if err != nil {
-		return report, fmt.Errorf("list applied migrations: %w", err)
-	}
-
+func down(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
+	var report Report
 	migration, err := planDown(migrations, applied)
 	if err != nil {
 		return report, fmt.Errorf("plan down migration: %w", err)
@@ -128,7 +129,7 @@ func (e *Engine) Down(ctx context.Context) (report Report, err error) {
 
 	startedAt := time.Now()
 
-	err = e.store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if err := tx.ExecMigration(ctx, migration, domain.DirectionDown); err != nil {
 			return err
 		}
@@ -138,7 +139,7 @@ func (e *Engine) Down(ctx context.Context) (report Report, err error) {
 	if err != nil {
 		duration := time.Since(startedAt)
 
-		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
+		if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 			return report, fmt.Errorf(
 				"rollback migration %s failed: %w; additionally failed to mark migration failed: %w",
 				migration.Version,
@@ -155,32 +156,8 @@ func (e *Engine) Down(ctx context.Context) (report Report, err error) {
 	return report, nil
 }
 
-func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
-	migrations, err := e.source.All(ctx)
-	if err != nil {
-		return report, fmt.Errorf("load migrations: %w", err)
-	}
-
-	release, err := e.locker.Acquire(ctx)
-	if err != nil {
-		return report, fmt.Errorf("acquire migration lock: %w", err)
-	}
-
-	defer func() {
-		if releaseErr := releaseLock(release); releaseErr != nil && err == nil {
-			err = releaseErr
-		}
-	}()
-
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
-		return report, fmt.Errorf("ensure version table: %w", err)
-	}
-
-	applied, err := e.store.AppliedVersions(ctx)
-	if err != nil {
-		return report, fmt.Errorf("list applied migrations: %w", err)
-	}
-
+func redo(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
+	var report Report
 	migration, err := planDown(migrations, applied)
 	if err != nil {
 		return report, fmt.Errorf("plan redo migration: %w", err)
@@ -189,7 +166,7 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 	report.Planned = []domain.Migration{migration}
 
 	downStartedAt := time.Now()
-	err = e.store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if err := tx.ExecMigration(ctx, migration, domain.DirectionDown); err != nil {
 			return err
 		}
@@ -199,7 +176,7 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 	if err != nil {
 		duration := time.Since(downStartedAt)
 
-		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
+		if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 			return report, fmt.Errorf(
 				"redo down migration %s failed: %w; additionally failed to mark migration failed: %w",
 				migration.Version,
@@ -215,7 +192,7 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 
 	upStartedAt := time.Now()
 
-	err = e.store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if err := tx.ExecMigration(ctx, migration, domain.DirectionUp); err != nil {
 			return err
 		}
@@ -225,7 +202,7 @@ func (e *Engine) Redo(ctx context.Context) (report Report, err error) {
 	if err != nil {
 		duration := time.Since(upStartedAt)
 
-		if markErr := e.store.MarkFailed(ctx, migration, err, duration); markErr != nil {
+		if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
 			return report, fmt.Errorf(
 				"redo up migration %s failed: %w; additionally failed to mark migration failed: %w",
 				migration.Version,

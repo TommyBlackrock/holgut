@@ -32,7 +32,9 @@ type TxStore interface {
 }
 
 type Locker interface {
+	// Acquire returns a store bound to the lock-owning session until release.
 	Acquire(ctx context.Context) (
+		store Store,
 		release func(context.Context) error,
 		err error,
 	)

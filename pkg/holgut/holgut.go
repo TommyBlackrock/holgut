@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/adapter/postgres"
 	"github.com/TommyBlackrock/holgut/internal/domain"
@@ -12,17 +13,26 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/source"
 )
 
-const DefaultMigrationsDir = "./migrations"
+const (
+	DefaultMigrationsDir       = "./migrations"
+	DefaultAdvisoryLockTimeout = 30 * time.Second
+)
 
 var (
-	ErrNilDB       = errors.New("nil database")
-	ErrNilMigrator = errors.New("nil migrator")
+	ErrNilDB                      = errors.New("nil database")
+	ErrNilMigrator                = errors.New("nil migrator")
+	ErrInvalidAdvisoryLockTimeout = errors.New("advisory lock timeout must not be negative")
+	// ErrAdvisoryLockTimeout also matches context.DeadlineExceeded when returned by a migration.
+	ErrAdvisoryLockTimeout = postgres.ErrAdvisoryLockTimeout
 )
 
 type Options struct {
 	MigrationsDir  string
 	AllowNonUTF8   bool
 	AdvisoryLockID int64
+	// AdvisoryLockTimeout limits pool checkout and lock acquisition, not migration execution.
+	// Zero uses DefaultAdvisoryLockTimeout.
+	AdvisoryLockTimeout time.Duration
 }
 
 type Migrator struct {
@@ -61,6 +71,9 @@ func openWithSource(
 	opts Options,
 	migrationSource engine.Source,
 ) (*Migrator, error) {
+	if opts.AdvisoryLockTimeout < 0 {
+		return nil, ErrInvalidAdvisoryLockTimeout
+	}
 	db, err := postgres.Open(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
@@ -84,14 +97,14 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 	if db == nil {
 		return nil, ErrNilDB
 	}
+	if opts.AdvisoryLockTimeout < 0 {
+		return nil, ErrInvalidAdvisoryLockTimeout
+	}
 
 	opts = opts.withDefaults()
 
 	store := postgres.NewStore(db)
-	locker := postgres.NewLocker(db)
-	if opts.AdvisoryLockID != 0 {
-		locker = postgres.NewLockerWithKey(db, opts.AdvisoryLockID)
-	}
+	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout)
 
 	return &Migrator{
 		engine: engine.New(migrationSource, store, locker),
@@ -186,6 +199,9 @@ func (m *Migrator) Close() error {
 }
 
 func (opts Options) withDefaults() Options {
+	if opts.AdvisoryLockTimeout == 0 {
+		opts.AdvisoryLockTimeout = DefaultAdvisoryLockTimeout
+	}
 	if opts.MigrationsDir == "" {
 		opts.MigrationsDir = DefaultMigrationsDir
 	}

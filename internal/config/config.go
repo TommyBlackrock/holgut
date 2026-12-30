@@ -17,7 +17,7 @@ const (
 	// DefaultMigrationsDir is used when neither flags nor YAML set a migrations path.
 	DefaultMigrationsDir = "./migrations"
 
-	// DefaultAdvisoryLockTimeout is reserved for the CLI lock-wait policy.
+	// DefaultAdvisoryLockTimeout bounds the CLI wait for a migration lock.
 	DefaultAdvisoryLockTimeout = 30 * time.Second
 
 	// EnvConfigPath points Holgut CLI to a YAML config file.

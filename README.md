@@ -274,7 +274,7 @@ Common flags:
 --dir <path>                    migrations directory, default ./migrations
 --type <sql|go>                 migration type, default sql
 --validate-utf8=<true|false>    validate SQL migration files as UTF-8
---advisory-lock-timeout <dur>   reserved for lock wait policy, default 30s
+--advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
 ```
 
 Exit codes:
@@ -287,6 +287,29 @@ Exit codes:
 
 `dbversion` intentionally prints only the version string, followed by a newline. This makes it
 suitable for shell scripts.
+
+## Advisory Lock Timeout
+
+`up`, `down`, and `redo` wait up to 30 seconds by default to check out a connection
+and acquire the PostgreSQL advisory lock. The limit does not apply to opening the
+initial database connection, loading files, running migrations, or waiting for table locks.
+The command keeps a single session for the lock and all transactions, including both
+steps of `redo`. It works with a pool limited to one connection.
+
+```bash
+holgut up --config ./holgut.yaml --advisory-lock-timeout 5s
+```
+
+The flag overrides YAML `advisory_lock_timeout`. Both require a positive Go duration.
+In the Go API, set `holgut.Options{AdvisoryLockTimeout: 5 * time.Second}`. Zero selects
+the default; negative values are rejected. A lock wait timeout matches both
+`errors.Is(err, holgut.ErrAdvisoryLockTimeout)` and `errors.Is(err, context.DeadlineExceeded)`.
+An earlier caller deadline or cancellation takes precedence. The CLI handles SIGINT
+and SIGTERM by canceling the operation and attempting to release the lock.
+
+Use a direct PostgreSQL connection or a session pool. PgBouncer transaction pooling
+does not support session-level advisory locks. All runners managing the same history
+must use the same lock ID. Do not release Holgut's lock from a migration.
 
 ## Migration State
 

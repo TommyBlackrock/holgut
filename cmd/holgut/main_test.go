@@ -101,6 +101,9 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		if !opts.AllowNonUTF8 {
 			t.Fatal("AllowNonUTF8 = false, want true")
 		}
+		if opts.AdvisoryLockTimeout != 750*time.Millisecond {
+			t.Fatalf("AdvisoryLockTimeout = %v, want 750ms", opts.AdvisoryLockTimeout)
+		}
 
 		return &fakeMigrator{
 			upReport: holgut.Report{
@@ -117,12 +120,28 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		"--dsn", "postgres://db",
 		"--dir", "./custom",
 		"--validate-utf8=false",
+		"--advisory-lock-timeout", "750ms",
 	})
 	if code != exitSuccess {
 		t.Fatalf("exit code = %d, want %d; stderr = %q", code, exitSuccess, stderr.String())
 	}
 	if stdout.String() != "applied 20260720000000 init_schema\n" {
 		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestRunLockTimeout(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(_ context.Context, _ string, opts holgut.Options) (migrator, error) {
+		if opts.AdvisoryLockTimeout != holgut.DefaultAdvisoryLockTimeout {
+			t.Fatalf("unexpected default timeout: %s", opts.AdvisoryLockTimeout)
+		}
+		return &fakeMigrator{upErr: holgut.ErrAdvisoryLockTimeout}, nil
+	}
+	code := app.run(t.Context(), []string{"up", "--dsn", "postgres://db"})
+	if code != exitError || stdout.Len() != 0 || !strings.Contains(stderr.String(), "advisory lock timeout") {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
 }
 

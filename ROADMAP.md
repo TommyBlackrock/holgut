@@ -229,11 +229,15 @@ transaction block"). Эта ошибка ловится ровно тем же �
 миграцию), поэтому смешивать его со scope одной транзакции — концептуальная ошибка, а не
 просто вопрос вкуса.
 ```go
-// internal/engine/locker.go
+// internal/engine/contracts.go
 type Locker interface {
-    Acquire(ctx context.Context) (release func(context.Context) error, err error)
+    Acquire(ctx context.Context) (store Store, release func(context.Context) error, err error)
 }
 ```
+
+С A0.2 возвращаемый `Store` привязан к тому же `*sql.Conn`, который взял блокировку.
+Используйте его для истории и всех транзакций команды до `release`. Так работает даже
+пул с `MaxOpenConns(1)`, а при потере сессии выполнение не переходит на другое соединение.
 
 ⚠️ **Исправление факта из более ранней версии этого документа.** Здесь раньше утверждалось,
 что `pg_advisory_lock` работает на уровне всего PostgreSQL-инстанса и требует вручную
@@ -872,7 +876,7 @@ migrations, err := source.All(ctx)
 if err != nil {
     return report, fmt.Errorf("load migrations: %w", err)
 }
-release, err := locker.Acquire(ctx)   // §2.4 — на всю команду, охватывает несколько транзакций
+store, release, err := locker.Acquire(ctx)   // §2.4 — на всю команду, охватывает несколько транзакций
 if err != nil {
     return report, fmt.Errorf("acquire migration lock: %w", err) // без этой проверки — паника на nil release
 }
@@ -1419,8 +1423,9 @@ SQL-мигратора: они **измеряют, проверяют и бло�
 состояние схемы. Сначала сверить объекты, данные и версию с ожидаемыми изменениями.
 
 **A0.2. Блокировки и отмена.** Передать `advisory_lock_timeout` из YAML/CLI через
-`pkg/holgut.Options` в PostgreSQL locker. Для CLI по умолчанию 30 с; определить семантику
-нулевого значения для Go API, отрицательные значения отвергать. Ограничить получение
+`pkg/holgut.Options` в PostgreSQL locker. По умолчанию 30 с; ноль в Go API выбирает
+этот же предел. В CLI и YAML явно заданное значение должно быть положительным.
+Отрицательные значения отвергать и в Go API. Ограничить получение
 соединения и ожидание лока, не длительность миграции. Учитывать более ранний deadline
 родителя и SIGINT/SIGTERM. Проверить `errors.Is` для отмены и таймаута. Освобождать лок
 в отдельном ограниченном контексте (§4.9), не терять ни ошибку операции, ни сбой очистки.
