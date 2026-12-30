@@ -310,6 +310,11 @@ The state table tracks:
 The `status` command merges filesystem migrations and database records. It can report pending,
 applied, failed, rolled back, changed, and orphaned migrations.
 
+If a `down` transaction fails and rolls back, the migration stays applied. Holgut returns the
+error without changing the recorded version or checksum. A subsequent `up` skips that version.
+The same rule applies to the first step of `redo`. If the rollback succeeds but reapplying
+the migration fails and rolls back, the migration is marked failed and can be retried with `up`.
+
 All public status timestamps are formatted in UTC.
 
 ## Development
@@ -371,7 +376,7 @@ Holgut keeps migration execution deliberately conservative:
 
 - one global advisory lock per migration run;
 - migration body and successful state write in the same transaction;
-- failed migrations recorded with error details;
+- failed applications recorded without overwriting an applied version;
 - checksum comparison for applied migrations;
 - out-of-order and orphaned migration guards;
 - UTC status timestamps;
