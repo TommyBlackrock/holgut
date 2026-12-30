@@ -126,6 +126,7 @@ func (s *Store) MarkFailed(
 	cause error,
 	duration time.Duration,
 ) error {
+	// A failed Down or a lost commit acknowledgement must not erase an applied version.
 	const query = `
 INSERT INTO holgut_schema_migrations (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
@@ -138,7 +139,8 @@ ON CONFLICT (version) DO UPDATE SET
     status = EXCLUDED.status,
     updated_at = EXCLUDED.updated_at,
     duration_ms = EXCLUDED.duration_ms,
-    error_message = EXCLUDED.error_message;
+    error_message = EXCLUDED.error_message
+WHERE holgut_schema_migrations.status <> 'applied';
 `
 
 	message := ""

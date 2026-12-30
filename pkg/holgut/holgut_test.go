@@ -5,9 +5,23 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/adapter/postgres"
 )
+
+func TestAdvisoryLockTimeoutOptions(t *testing.T) {
+	if got := (Options{}).withDefaults().AdvisoryLockTimeout; got != 30*time.Second {
+		t.Fatalf("default timeout = %s, want 30s", got)
+	}
+	opts := Options{AdvisoryLockTimeout: -time.Second}
+	if _, err := New(new(sql.DB), opts); !errors.Is(err, ErrInvalidAdvisoryLockTimeout) {
+		t.Fatalf("New() error = %v, want ErrInvalidAdvisoryLockTimeout", err)
+	}
+	if _, err := OpenWithGoMigrations(t.Context(), "", opts, nil); !errors.Is(err, ErrInvalidAdvisoryLockTimeout) {
+		t.Fatalf("OpenWithGoMigrations() error = %v, want timeout validation before connecting", err)
+	}
+}
 
 func TestNewRejectsNilDB(t *testing.T) {
 	_, err := New(nil, Options{})

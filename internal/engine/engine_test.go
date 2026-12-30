@@ -10,6 +10,42 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
+func TestEngineLockErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*Engine, context.Context) (Report, error)
+	}{
+		{"up", (*Engine).Up},
+		{"down", (*Engine).Down},
+		{"redo", (*Engine).Redo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &callRecorder{}
+			locker := &fakeLocker{recorder: recorder, acquireErr: context.DeadlineExceeded}
+			e := New(&fakeSource{recorder: recorder}, nil, locker)
+			if _, err := tc.run(e, t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected lock deadline, got %v", err)
+			}
+			if !slices.Equal(recorder.calls, []string{"source.all", "lock.acquire"}) {
+				t.Fatalf("calls on failed acquire: %v", recorder.calls)
+			}
+
+			recorder.calls = nil
+			locker.acquireErr = nil
+			locker.releaseErr = errors.New("unlock failed")
+			locker.store = &fakeStore{recorder: recorder, ensureErr: context.Canceled}
+			_, err := tc.run(e, t.Context())
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, locker.releaseErr) {
+				t.Fatalf("expected both cancellation and unlock errors, got %v", err)
+			}
+			want := []string{"source.all", "lock.acquire", "store.ensure_version_table", "lock.release"}
+			if !slices.Equal(recorder.calls, want) {
+				t.Fatalf("calls = %v, want %v", recorder.calls, want)
+			}
+		})
+	}
+}
+
 func TestEngineUpAppliesPendingMigrations(t *testing.T) {
 	recorder := &callRecorder{}
 
@@ -32,7 +68,7 @@ func TestEngineUpAppliesPendingMigrations(t *testing.T) {
 		recorder:   recorder,
 		migrations: migrations,
 	}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -92,7 +128,7 @@ func TestEngineUpMarksFailedAndStopsWhenMigrationFails(t *testing.T) {
 		recorder:   recorder,
 		migrations: migrations,
 	}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -164,7 +200,7 @@ func TestEngineDownRollsBackLatestAppliedMigration(t *testing.T) {
 		recorder:   recorder,
 		migrations: migrations,
 	}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -230,7 +266,7 @@ func TestEngineDownMarksFailedWhenRollbackMigrationFails(t *testing.T) {
 		recorder:   recorder,
 		migrations: migrations,
 	}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -293,7 +329,7 @@ func TestEngineRedoRollsBackAndAppliesLatestMigration(t *testing.T) {
 		recorder:   recorder,
 		migrations: migrations,
 	}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -359,7 +395,7 @@ func TestEngineRedoMarksFailedWhenDownFails(t *testing.T) {
 	}
 	store := &fakeStore{recorder: recorder, applied: applied, txStore: txStore}
 	source := &fakeSource{recorder: recorder, migrations: migrations}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -400,7 +436,7 @@ func TestEngineRedoMarksFailedWhenUpFails(t *testing.T) {
 	}
 	store := &fakeStore{recorder: recorder, applied: applied, txStore: txStore}
 	source := &fakeSource{recorder: recorder, migrations: migrations}
-	locker := &fakeLocker{recorder: recorder}
+	locker := &fakeLocker{recorder: recorder, store: store}
 
 	engine := New(source, store, locker)
 
@@ -709,19 +745,20 @@ func (s *fakeTxStore) MarkRolledBack(
 
 type fakeLocker struct {
 	recorder *callRecorder
+	store    Store
 
 	acquireErr error
 	releaseErr error
 }
 
-func (l *fakeLocker) Acquire(ctx context.Context) (func(context.Context) error, error) {
+func (l *fakeLocker) Acquire(ctx context.Context) (Store, func(context.Context) error, error) {
 	l.recorder.add("lock.acquire")
 
 	if l.acquireErr != nil {
-		return nil, l.acquireErr
+		return nil, nil, l.acquireErr
 	}
 
-	return func(ctx context.Context) error {
+	return l.store, func(ctx context.Context) error {
 		l.recorder.add("lock.release")
 		return l.releaseErr
 	}, nil

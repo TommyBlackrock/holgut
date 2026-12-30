@@ -8,8 +8,16 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
+// Reads may use the pool. Locked commands use a single *sql.Conn for all operations.
+type database interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 type Store struct {
-	db *sql.DB
+	db database
 }
 
 func NewStore(db *sql.DB) *Store {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -41,7 +43,10 @@ type app struct {
 }
 
 func main() {
-	os.Exit(newApp(os.Stdout, os.Stderr).run(context.Background(), os.Args[1:]))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := newApp(os.Stdout, os.Stderr).run(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
 }
 
 func newApp(stdout io.Writer, stderr io.Writer) app {
@@ -161,8 +166,9 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
-		MigrationsDir: cfg.MigrationsDir,
-		AllowNonUTF8:  !cfg.ValidateUTF8,
+		MigrationsDir:       cfg.MigrationsDir,
+		AllowNonUTF8:        !cfg.ValidateUTF8,
+		AdvisoryLockTimeout: cfg.AdvisoryLockTimeout,
 	})
 	if err != nil {
 		writef(a.stderr, "open database: %v\n", err)
@@ -171,7 +177,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	code := a.executeDatabaseCommand(ctx, command, m)
-	if err := m.Close(); err != nil && code == exitSuccess {
+	if err := m.Close(); err != nil {
 		writef(a.stderr, "close database: %v\n", err)
 
 		return exitError
@@ -288,7 +294,7 @@ Flags:
   --dir <path>                    migrations directory, default ./migrations
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
-  --advisory-lock-timeout <dur>   reserved for lock wait policy, default 30s`)
+  --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s`)
 }
 
 func writef(writer io.Writer, format string, args ...any) {
