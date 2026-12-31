@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/TommyBlackrock/holgut/internal/config"
@@ -74,6 +75,19 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 		versionLabel(plan.CurrentVersion), versionLabel(plan.TargetVersion), len(plan.Pending))
 	for _, step := range plan.Pending {
 		writef(out, "up %s %s (%s) %s\n", step.Version, step.Name, step.Type, step.Checksum)
+		writef(out, "  risk: %s\n", step.RiskLevel)
+		for _, r := range step.Risks {
+			writef(out, "  line %d: %s [%s]", r.Line, r.Operation, r.Level)
+			if r.Schema != "" {
+				writef(out, " schema=%q", r.Schema)
+			}
+			if r.Table != "" {
+				writef(out, " table=%q", r.Table)
+			}
+			writef(out, " lock=%s rewrite=%s statistics=%s estimated_bytes=%s estimated_rows=%s\n",
+				r.Lock, r.Rewrite, r.Statistics, estimateLabel(r.EstimatedBytes), estimateLabel(r.EstimatedRows))
+			writef(out, "    %s\n", r.Recommendation)
+		}
 		if step.NoTransaction {
 			writeln(out, "  NoTransaction: concurrent index DDL commits separately from history")
 		}
@@ -89,6 +103,13 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 		}
 	}
 	return out.Flush()
+}
+
+func estimateLabel(value *int64) string {
+	if value == nil {
+		return "unknown"
+	}
+	return strconv.FormatInt(*value, 10)
 }
 
 func versionLabel(version string) string {

@@ -17,7 +17,13 @@ func (s statement) checkAlter(report Report) {
 	if s.at(i) == "*" {
 		i++
 	}
+	if i < len(s) {
+		s[i:].eachAction(func(action statement) { action.checkAction(report) })
+	}
+}
 
+func (s statement) eachAction(visit func(statement)) {
+	i := 0
 	for i < len(s) {
 		start := i
 		for i < len(s) && s[i].Text != "," {
@@ -30,7 +36,7 @@ func (s statement) checkAlter(report Report) {
 			i++
 		}
 		if i > start {
-			s[start:i].checkAction(report)
+			visit(s[start:i])
 		}
 		i++
 	}

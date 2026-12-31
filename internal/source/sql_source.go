@@ -40,8 +40,16 @@ func NewSQL(dir string, allowNonUTF8 bool) *SQLSource {
 }
 
 func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
+	return s.load(ctx, false)
+}
+
+func (s *SQLSource) AllForPlan(ctx context.Context) ([]domain.Migration, error) {
+	return s.load(ctx, true)
+}
+
+func (s *SQLSource) load(ctx context.Context, assess bool) ([]domain.Migration, error) {
 	migrations := make([]domain.Migration, 0)
-	err := s.walk(ctx, func(file sqlFile) error {
+	err := s.walk(ctx, assess, func(file sqlFile) error {
 		var upBlocked, downBlocked error
 		var findings []domain.SafetyFinding
 		for _, f := range file.problems {
@@ -79,6 +87,7 @@ func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
 			ConcurrentIndex: file.index,
 			UpBlocked:       upBlocked,
 			UpFindings:      findings,
+			UpRisks:         file.upRisks,
 			DownBlocked:     downBlocked,
 		})
 		return nil
@@ -95,6 +104,7 @@ type sqlFile struct {
 	sections            sqlparser.Sections
 	index               *domain.Index
 	problems            []Finding
+	upRisks             []domain.OperationRisk
 }
 
 func (f *sqlFile) problem(line, column int, code, message string, cause error) {
@@ -106,7 +116,7 @@ func (f *sqlFile) problem(line, column int, code, message string, cause error) {
 
 // walk shares discovery and parsing between fail-fast execution and offline
 // validation. ReadDir orders filenames by their fixed-width version prefix.
-func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
+func (s *SQLSource) walk(ctx context.Context, assess bool, visit func(sqlFile) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -145,7 +155,7 @@ func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
 			}
 		}
 
-		file.read(entry.Type(), s.allowNonUTF8)
+		file.read(entry.Type(), s.allowNonUTF8, assess)
 		for _, v := range file.sections.RequiresBatch {
 			if !batches[v] {
 				file.problem(1, 1, "HG_BATCH_DEPENDENCY", "RequiresBatch must reference an earlier Batch version: "+v, sqlparser.ErrInvalidFormat)
@@ -173,7 +183,7 @@ func latestSQLVersion(entries []os.DirEntry) string {
 	return ""
 }
 
-func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
+func (f *sqlFile) read(mode os.FileMode, allowNonUTF8, assess bool) {
 	// Follow file symlinks as before, but do not block on named pipes.
 	if mode&os.ModeSymlink != 0 {
 		info, err := os.Stat(f.path)
@@ -213,7 +223,11 @@ func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
 				Message: "concurrent index operations require a separate -- +holgut NoTransaction file",
 			})
 		}
+		var codes []string
 		sqlsafety.Check(tokens, func(at sqlparser.Token, code, message string) {
+			if assess && direction == domain.DirectionUp {
+				codes = append(codes, code)
+			}
 			finding := Finding{
 				Path: f.path, Line: at.Line, Column: at.Column, Direction: direction,
 				Code: code, Severity: "warn", Message: message,
@@ -224,6 +238,9 @@ func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
 			}
 			f.problems = append(f.problems, finding)
 		})
+		if assess && direction == domain.DirectionUp {
+			f.upRisks = append(f.upRisks, sqlsafety.Assess(tokens, codes)...)
+		}
 	})
 	for _, p := range problems {
 		f.problem(p.Line, p.Column, p.Code, p.Message, p)

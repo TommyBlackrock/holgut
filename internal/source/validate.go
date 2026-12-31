@@ -45,7 +45,7 @@ type ValidationReport struct {
 // the SQL bodies of previously inspected files.
 func (s *SQLSource) Validate(ctx context.Context) (ValidationReport, error) {
 	report := ValidationReport{Findings: []Finding{}}
-	err := s.walk(ctx, func(file sqlFile) error {
+	err := s.walk(ctx, false, func(file sqlFile) error {
 		report.Files++
 		report.Findings = append(report.Findings, file.problems...)
 		return nil

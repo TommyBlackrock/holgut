@@ -8,6 +8,27 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/engine"
 )
 
+func TestPlanStepRisk(t *testing.T) {
+	for _, tc := range []struct {
+		levels []string
+		want   string
+	}{
+		{nil, "unknown"},
+		{[]string{"low", "medium"}, "medium"},
+		{[]string{"unknown", "medium"}, "unknown"},
+		{[]string{"high", "unknown"}, "high"},
+		{[]string{"high", "critical", "unknown"}, "critical"},
+	} {
+		var risks []OperationRisk
+		for _, level := range tc.levels {
+			risks = append(risks, OperationRisk{Level: level})
+		}
+		if got := stepRisk(risks); got != tc.want {
+			t.Errorf("stepRisk(%v) = %q, want %q", tc.levels, got, tc.want)
+		}
+	}
+}
+
 func TestPublicReportConvertsEngineReport(t *testing.T) {
 	report := engine.Report{
 		Planned: []domain.Migration{

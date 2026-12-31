@@ -291,6 +291,45 @@ Check the error before using the result. A plan is a snapshot, not a rehearsal:
 it cannot prove SQL validity, write permissions or execution time. A later
 `up` rebuilds the plan against the current history under the advisory lock.
 
+### PostgreSQL risk assessment
+
+`plan`, `up --dry-run` and `preflight` report the risk of each pending **Up**
+step. In JSON, inspect `pending[].risk_level` and `pending[].risks[]`. In Go,
+use `PlanStep.RiskLevel` and `PlanStep.Risks`. Each operation includes its
+source line, direct target, likely `lock_mode`, table `rewrite` risk and a
+recommended action. For example, before changing a column type, look for
+`ACCESS EXCLUSIVE` and `rewrite: "possible"`, then rehearse on representative data.
+
+| Base risk | Examples |
+| --- | --- |
+| `low` | Creating a simple table |
+| `medium` | Validating a constraint, building an index concurrently, bounded writes |
+| `high` | Changing a column type, building a regular index, updating or deleting without `WHERE` |
+| `critical` | Dropping a table or column, truncating a table |
+
+Holgut looks up all distinct existing targets in one catalog query in the same
+read-only snapshot as the history. Unqualified names follow the current search
+path. [PostgreSQL planner statistics](https://www.postgresql.org/docs/16/catalog-pg-class.html)
+provide `estimated_rows` and `estimated_bytes` (heap pages times block size,
+excluding indexes and TOAST). These estimates can be stale. At **1 GiB or
+1,000,000 rows**, `medium` rises to `high` and `high` to `critical`, once per
+operation. The estimates describe the whole table, not the rows a write will touch.
+
+Missing estimates are `null`, not zero. Check `statistics`: `unknown` for missing
+statistics, `not_visible` for a missing or inaccessible name, `unresolved` for
+an unparsed target, `partitioned_or_inherited` for parents, `unsupported` for
+other relation kinds, or `not_applicable` when no lookup is needed. Holgut does
+not simulate earlier DDL in the plan, inspect trigger effects or run Go callbacks.
+Unclassified operations and Go steps are `unknown`; a known `high` or `critical`
+operation still takes precedence over `unknown` in a mixed step.
+
+These are advisory estimates, not predictions of lock wait time. For most
+[ALTER TABLE](https://www.postgresql.org/docs/16/sql-altertable.html) operations
+Holgut conservatively reports `ACCESS EXCLUSIVE`; actual
+[lock modes](https://www.postgresql.org/docs/16/explicit-locking.html) depend on the
+subcommands. Risk levels do not change exit codes, `--strict` or execution.
+Safety exceptions suppress matching findings, not the risk assessment.
+
 ### Resolving migration conflicts
 
 After merging branches, run `holgut validate` on the combined directory, then

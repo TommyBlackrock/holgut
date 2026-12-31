@@ -77,19 +77,25 @@ func TestPostgresPlanReadOnly(t *testing.T) {
 	if historyRow(ctx, t, db, next) != before || tableRowCount(ctx, t, db, schema, "entries") != 1 {
 		t.Fatal("preview changed migration state")
 	}
+	var statsQueries int
 	for _, query := range queries {
 		switch {
 		case strings.HasPrefix(query, "begin") && strings.Contains(query, "read only") && strings.Contains(query, "repeatable read"):
 		case strings.HasPrefix(query, "select pg_catalog.current_database()"):
 		case strings.HasPrefix(query, "select version, name, status, checksum"):
+		case strings.HasPrefix(query, `select requested."schema", requested."table"`):
+			statsQueries++
+			if !strings.Contains(query, "pg_catalog.pg_class") || strings.Contains(query, "count(*)") {
+				t.Errorf("expected catalog estimates only: %s", query)
+			}
 		case strings.HasPrefix(query, "select run_id,command,migration_version"):
 		case query == "rollback":
 		default:
 			t.Errorf("unexpected statement in preview: %s", query)
 		}
 	}
-	if len(queries) != 8 {
-		t.Fatalf("expected two snapshots, two target reads, history and recovery check: %v", queries)
+	if len(queries) != 9 || statsQueries != 1 {
+		t.Fatalf("expected two snapshots and one pending-only statistics read, got %d statements, %d estimates", len(queries), statsQueries)
 	}
 
 	// New pending work is checked again, not cached from the previous plan.
@@ -211,6 +217,7 @@ func TestPostgresPlanGoNeverCallsCallbacks(t *testing.T) {
 	}
 	plan, err := m.Plan(ctx)
 	if err != nil || len(plan.Pending) != 1 || plan.Pending[0].Type != holgut.MigrationTypeGo ||
+		plan.Pending[0].RiskLevel != "unknown" || len(plan.Pending[0].Risks) != 0 ||
 		tableExists(ctx, t, db, schema, "holgut_schema_migrations") {
 		t.Fatalf("Go plan: %+v, %v", plan, err)
 	}

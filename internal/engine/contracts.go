@@ -13,8 +13,8 @@ type Source interface {
 }
 
 type Store interface {
-	// ReadHistory must not bootstrap the history table or acquire migration locks.
-	ReadHistory(ctx context.Context) (History, error)
+	// History and optional table estimates share a single read-only snapshot.
+	WithPreview(ctx context.Context, read func(History, TableLookup) error) error
 	AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	StatusWithEvents(ctx context.Context) ([]domain.VersionRecord, map[string]audit.Event, error)
 	DBVersion(ctx context.Context) (string, error)

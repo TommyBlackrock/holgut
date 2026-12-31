@@ -112,6 +112,9 @@ func (s *Store) AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
 
 func (s *Store) status(ctx context.Context, verbose bool) (records []domain.VersionRecord, events map[string]audit.Event, err error) {
 	_, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
+		if !target.HasHistory {
+			return nil
+		}
 		var readErr error
 		records, readErr = queryVersionRecords(ctx, tx, fmt.Sprintf(versionsSQL, historyTable(target.Schema)))
 		if readErr != nil {
@@ -146,6 +149,9 @@ FROM %s
 WHERE status = 'applied';
 `
 	_, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
+		if !target.HasHistory {
+			return nil
+		}
 		return tx.QueryRowContext(ctx, fmt.Sprintf(query, historyTable(target.Schema))).Scan(&version)
 	})
 	return version, err

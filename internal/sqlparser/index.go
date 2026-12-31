@@ -9,8 +9,29 @@ import (
 )
 
 // Keep the accepted grammar narrow enough to verify against pg_get_indexdef.
-// Only this pass retains identifier spelling. Literal placeholders cannot match.
+// Literal placeholders cannot match.
 var identifier = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")$`)
+
+// Keep the spelling of single-line quoted identifiers separate from the
+// keyword stream. A literal, including its contents, always stays masked.
+func identifierToken(line string, offset int, text string) string {
+	switch {
+	case line[offset] == '"':
+		for i := offset + 1; i < len(line); i++ {
+			if line[i] != '"' {
+				continue
+			}
+			if i+1 < len(line) && line[i+1] == '"' {
+				i++
+				continue
+			}
+			return line[offset : i+1]
+		}
+	case line[offset] >= utf8.RuneSelf:
+		return "?"
+	}
+	return text
+}
 
 type indexTokens []string
 
@@ -19,27 +40,9 @@ func indexWords(sql string) indexTokens {
 	var words indexTokens
 	for line := range strings.SplitSeq(sql, "\n") {
 		state.scan(line, func(offset int, text string) {
-			switch {
-			case text == ";":
-				return
-			case line[offset] == '"':
-				// The lexer masks quoted identifiers. Recover a single-line
-				// name including doubled quotes; reject multiline names.
-				for i := offset + 1; i < len(line); i++ {
-					if line[i] != '"' {
-						continue
-					}
-					if i+1 < len(line) && line[i+1] == '"' {
-						i++
-						continue
-					}
-					text = line[offset : i+1]
-					break
-				}
-			case line[offset] >= utf8.RuneSelf:
-				text = "?"
+			if text != ";" {
+				words = append(words, identifierToken(line, offset, text))
 			}
-			words = append(words, text)
 		})
 	}
 	return words
@@ -54,11 +57,21 @@ func (w *indexTokens) take(word string) bool {
 }
 
 func (w *indexTokens) name() string {
-	if len(*w) == 0 || !identifier.MatchString((*w)[0]) {
+	if len(*w) == 0 {
 		return ""
 	}
-	name := (*w)[0]
+	name := identifierName((*w)[0])
+	if name == "" {
+		return ""
+	}
 	*w = (*w)[1:]
+	return name
+}
+
+func identifierName(name string) string {
+	if !identifier.MatchString(name) {
+		return ""
+	}
 	if name[0] == '"' {
 		name = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
 	} else {

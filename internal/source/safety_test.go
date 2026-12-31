@@ -30,6 +30,27 @@ func TestSQLSafetyBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestOnlyPlanCollectsUpRisks(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "20261231123456_users.sql",
+		"-- +holgut Up\nUPDATE users SET active = true;\n-- +holgut Down\nDROP TABLE users;")
+	src := NewSQL(dir, false)
+	exec, err := src.All(t.Context())
+	if err != nil || len(exec) != 1 || len(exec[0].UpRisks) != 0 {
+		t.Fatalf("execution: %+v, %v", exec, err)
+	}
+	plan, err := src.AllForPlan(t.Context())
+	if err != nil || len(plan) != 1 || len(plan[0].UpRisks) != 1 {
+		t.Fatalf("preview: %+v, %v", plan, err)
+	}
+	if r := plan[0].UpRisks[0]; r.Operation != "UPDATE" || r.Level != "high" || r.Line != 2 {
+		t.Fatalf("up risk: %+v", r)
+	}
+	if exec[0].Checksum != plan[0].Checksum || exec[0].UpSQL != plan[0].UpSQL || exec[0].DownSQL != plan[0].DownSQL {
+		t.Fatal("assessment changed migration content")
+	}
+}
+
 func TestSafetyUsesExecutedSectionAndFileCoordinates(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "20261231123456_users.sql",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 )
 
@@ -28,14 +29,35 @@ type PreflightReport struct {
 
 // PlanStep describes a pending migration without the SQL body or Go callback.
 type PlanStep struct {
-	Batched       bool          `json:"batched,omitempty"`
-	RequiresBatch []string      `json:"requires_batch,omitempty"`
-	NoTransaction bool          `json:"no_transaction,omitempty"`
-	Version       string        `json:"version"`
-	Name          string        `json:"name"`
-	Type          MigrationType `json:"type"`
-	Checksum      string        `json:"checksum"`
-	Findings      []PlanFinding `json:"findings"`
+	RiskLevel     string          `json:"risk_level"`
+	Risks         []OperationRisk `json:"risks"`
+	Batched       bool            `json:"batched,omitempty"`
+	RequiresBatch []string        `json:"requires_batch,omitempty"`
+	NoTransaction bool            `json:"no_transaction,omitempty"`
+	Version       string          `json:"version"`
+	Name          string          `json:"name"`
+	Type          MigrationType   `json:"type"`
+	Checksum      string          `json:"checksum"`
+	Findings      []PlanFinding   `json:"findings"`
+}
+
+// OperationRisk describes one direct Up target using pre-migration statistics.
+// EstimatedBytes excludes indexes and TOAST. Nil estimates mean unknown.
+type OperationRisk = domain.OperationRisk
+
+// Unknown coverage must not hide an identified high-risk operation.
+func stepRisk(risks []OperationRisk) string {
+	if len(risks) == 0 {
+		return "unknown"
+	}
+	rank := map[string]int{"low": 1, "medium": 2, "unknown": 3, "high": 4, "critical": 5}
+	level := "low"
+	for _, r := range risks {
+		if rank[r.Level] > rank[level] {
+			level = r.Level
+		}
+	}
+	return level
 }
 
 // PlanFinding describes a safety check in a pending Up section.
@@ -92,10 +114,14 @@ func publicPlan(p engine.Plan) Plan {
 	}
 	for _, m := range p.Pending {
 		step := PlanStep{
+			RiskLevel: stepRisk(m.UpRisks), Risks: m.UpRisks,
 			Batched: m.Batch != nil, RequiresBatch: m.RequiresBatch,
 			NoTransaction: m.ConcurrentIndex != nil,
 			Version:       m.Version, Name: m.Name, Type: MigrationType(m.Type), Checksum: m.Checksum,
 			Findings: make([]PlanFinding, 0, len(m.UpFindings)),
+		}
+		if step.Risks == nil {
+			step.Risks = []OperationRisk{}
 		}
 		for _, f := range m.UpFindings {
 			step.Findings = append(step.Findings, PlanFinding{

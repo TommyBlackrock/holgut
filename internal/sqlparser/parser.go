@@ -58,10 +58,20 @@ func Inspect(input string) (Sections, []Problem) {
 type Token struct {
 	Text         string
 	Line, Column int
+	spelling     string
+}
+
+// Identifier returns a normalized PostgreSQL name for a token at a known
+// identifier position. Unknown spellings must not be used for catalog lookups.
+func (t Token) Identifier() string {
+	if t.spelling != "" {
+		return identifierName(t.spelling)
+	}
+	return identifierName(t.Text)
 }
 
 // InspectStatements exposes a temporary token slice for static checks only.
-// INSERT and VALUES are represented by their leading command.
+// Retain only a bounded prefix of INSERT and VALUES statements.
 // Execution always uses the original section, never the token stream.
 func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sections, []Problem) {
 	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
@@ -182,7 +192,11 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 				}
 				column += utf8.RuneCountInString(line[offset:start])
 				offset = start
-				statement.add(Token{text, n, column})
+				t := Token{Text: text, Line: n, Column: column}
+				if line[start] == '"' || line[start] >= utf8.RuneSelf {
+					t.spelling = identifierToken(line, start, text)
+				}
+				statement.add(t)
 			}
 		}
 		if !state.scan(line, emit) {
