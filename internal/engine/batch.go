@@ -40,7 +40,7 @@ func checkBatches(files []domain.Migration, applied []domain.VersionRecord, prog
 			return fmt.Errorf("%w: batch %s", ErrChangedMigration, version)
 		}
 		if p.State != domain.BatchCompleted && version != resume {
-			return fmt.Errorf("batch %s: %w", version, batchStateError(p.State))
+			return fmt.Errorf("batch %s: %w", version, BatchStateError(p.State))
 		}
 	}
 	for _, m := range files {
@@ -58,7 +58,8 @@ func checkBatches(files []domain.Migration, applied []domain.VersionRecord, prog
 	return nil
 }
 
-func batchStateError(state string) error {
+// BatchStateError classifies an incomplete checkpoint for both planning and status.
+func BatchStateError(state string) error {
 	switch state {
 	case domain.BatchPaused:
 		return audit.ErrBatchPaused

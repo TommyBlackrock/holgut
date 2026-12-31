@@ -355,6 +355,9 @@ func TestPostgresConcurrentIndexInterruptedBeforeDDL(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Status != holgut.StatusOrphaned || rows[0].LatestEvent == nil || rows[0].LatestEvent.RunID != event.RunID {
 		t.Fatalf("missing interrupted event: %+v %v", rows, err)
 	}
+	if err := holgut.CheckStatus(rows); !errors.Is(err, holgut.ErrRecoveryRequired) || !errors.Is(err, holgut.ErrOrphanedMigration) {
+		t.Fatalf("strict status missed interrupted index or missing file: %v", err)
+	}
 	if _, err := missing.Up(ctx); !errors.Is(err, holgut.ErrRecoveryRequired) {
 		t.Fatalf("missing file bypass: %v", err)
 	}

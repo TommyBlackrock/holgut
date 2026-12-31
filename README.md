@@ -20,7 +20,7 @@ Current scope:
 - `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `resume`, `cancel`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Optional transaction-local PostgreSQL statement and lock timeouts.
-- Migration checksums.
+- Migration checksums and read-only history checks for CI with `status --strict`.
 - Append-only migration attempt events and structured text or JSON logs.
 - Opt-in concurrent B-tree index migrations with catalog checks and explicit recovery.
 - Opt-in PostgreSQL backfills with atomic per-batch checkpoints and dependency checks.
@@ -288,7 +288,7 @@ Without assertions, Holgut uses the current database and first usable schema.
 | Missing history or audit table | `USAGE` and `CREATE` on the schema to initialize the missing tables |
 | Existing history | Schema `USAGE` and `SELECT`, `INSERT`, `UPDATE` on `holgut_schema_migrations` |
 | Existing audit table | `SELECT` and `INSERT` on `holgut_migration_events`; no update or delete grant needed |
-| Read-only commands | Schema `USAGE` and permission to read existing history; `status --verbose` also reads existing audit events |
+| Read-only commands | Schema `USAGE` and permission to read existing history and batch metadata; `status --verbose` and `status --strict` also need `SELECT` on existing audit events |
 
 Preflight checks the session's default read-only mode, recovery state, history
 column types and nullability, and a usable unique key on `version`. An unusable
@@ -681,7 +681,7 @@ holgut down [flags] [--resume-run <id>]
 holgut redo [flags]
 holgut resume --version <14-digit-version> [flags]
 holgut cancel --version <14-digit-version> [flags]
-holgut status [flags] [--verbose] [--format text|json]
+holgut status [flags] [--strict] [--verbose] [--format text|json]
 holgut dbversion [flags]
 ```
 
@@ -702,7 +702,7 @@ Exit codes:
 
 ```text
 0   success
-1   execution, validation, planning or preflight error, or a warning in strict mode
+1   execution or check failure, including strict warnings or inconsistent status
 2   usage or configuration error
 ```
 
@@ -795,6 +795,33 @@ The same rule applies to the first step of `redo`. If the rollback succeeds but 
 the migration fails and rolls back, the migration is marked failed and can be retried with `up`.
 
 All public status timestamps are formatted in UTC.
+
+### Checking History in CI
+
+```sh
+holgut status --dsn "$DB_DSN" --dir ./migrations --strict --format=json
+```
+
+Plain `status` is informational. With `--strict`, Holgut prints the full report
+to stdout, lists affected versions on stderr and exits with code 1 if it finds:
+
+- a changed, orphaned, failed or unrecognized migration state;
+- a pending or rolled-back version below the latest applied version;
+- an unfinished batch or a completed checkpoint inconsistent with its direction;
+- a `NoTransaction` start without a terminal event. Check for a live runner
+  before attempting recovery.
+
+New pending versions and ordinary rollbacks above the current version are fine.
+A failed transactional Down does not invalidate an applied migration. The check
+uses one read-only snapshot, takes no migration lock and never runs migration SQL.
+Add `--verbose` to include the latest event in the output. The JSON schema stays
+at version 1. In Go, pass the complete result of `m.StatusVerbose(ctx)` to
+`holgut.CheckStatus(rows)` after checking the read error. Use `errors.Is` to
+identify individual causes such as `holgut.ErrChangedMigration`.
+
+This checks recorded history, not the live schema or whether all migrations
+have been deployed. On a fresh database, pending files alone pass. Use
+`preflight --strict` to also flag an existing schema without migration history.
 
 ## Migration Audit
 

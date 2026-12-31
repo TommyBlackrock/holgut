@@ -159,7 +159,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	var resumeID string
 	var resumeSet bool
 	var batch batchFlags
-	var executionFlags *flag.FlagSet
+	var commandFlags *flag.FlagSet
 	write := command == "up" || command == "down" || command == "redo" || command == "resume" || command == "cancel"
 	logFormat := "text"
 	format := "text"
@@ -169,6 +169,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		MigrationTimeouts: command == "up" || command == "down" || command == "redo",
 		LookupEnv:         a.lookupEnv,
 		RegisterFlags: func(flags *flag.FlagSet) {
+			commandFlags = flags
 			if command == "up" || command == "down" {
 				flags.Func("resume-run", "reconcile one interrupted NoTransaction step", func(id string) error {
 					if resumeSet || id == "" {
@@ -179,7 +180,6 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 				})
 			}
 			if write {
-				executionFlags = flags
 				batch.register(flags, command)
 				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
 				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
@@ -189,6 +189,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 			}
 			if command == "status" {
 				flags.BoolVar(&verbose, "verbose", false, "include latest audit events")
+				flags.BoolVar(&strict, "strict", false, "fail on inconsistent or incomplete migration history")
 				flags.StringVar(&format, "format", "text", "status output: text or json")
 			}
 			if command == "up" {
@@ -211,11 +212,13 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	preview := command == "plan" || command == "preflight" || dryRun
-	if write {
-		if err := validateExecutionFlags(executionFlags, args, preview || resumeSet); err != nil {
+	if write || command == "status" {
+		if err := validateGuardedFlags(commandFlags, args, command, preview || resumeSet); err != nil {
 			writef(a.stderr, "usage error: %v\n", err)
 			return exitUsage
 		}
+	}
+	if write {
 		if err := batch.validate(command); err != nil {
 			writef(a.stderr, "usage error: %v\n", err)
 			return exitUsage
@@ -244,7 +247,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		writeln(a.stderr, "usage error: preview flags require up --dry-run")
 		return exitUsage
 	}
-	if preview && cfg.MigrationsDir == "" {
+	if (preview || command == "status" && strict) && cfg.MigrationsDir == "" {
 		writef(a.stderr, "usage error: %s requires a non-empty directory and --format text or json\n", command)
 		return exitUsage
 	}
@@ -287,7 +290,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	if preview {
 		code = a.runPlan(ctx, m, command, format, strict, cfg.SafetyExceptions)
 	} else if command == "status" {
-		code = a.runStatus(ctx, m, verbose, format)
+		code = a.runStatus(ctx, m, verbose, strict, format)
 	} else if command == "resume" {
 		report, err := m.Resume(ctx, batch.version)
 		code = a.printReport(command, report, err)
@@ -310,14 +313,17 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	return code
 }
 
-// Reject duplicate limits and flags swallowed as another option's value.
-func validateExecutionFlags(flags *flag.FlagSet, args []string, previewOrIndex bool) error {
+// Reject duplicate safeguards and flags swallowed as another option's value.
+func validateGuardedFlags(flags *flag.FlagSet, args []string, command string, previewOrIndex bool) error {
 	seen := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { seen[f.Name] = true })
 	for _, arg := range args {
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		limit := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" || name == "lock-timeout"
-		if !strings.HasPrefix(arg, "-") || !limit {
+		guarded := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" || name == "lock-timeout"
+		if command == "status" {
+			guarded = name == "strict"
+		}
+		if !strings.HasPrefix(arg, "-") || !guarded {
 			continue
 		}
 		if !seen[name] || previewOrIndex {
@@ -432,7 +438,7 @@ func (a app) printUsage() {
   holgut redo [flags]
   holgut resume --version <version> [flags]
   holgut cancel --version <version> [flags]
-  holgut status [flags] [--verbose] [--format text|json]
+  holgut status [flags] [--strict] [--verbose] [--format text|json]
   holgut dbversion [flags]
 
 Flags:
@@ -465,10 +471,11 @@ Migration audit (up, down, redo, resume, cancel):
   --git-sha <sha>                 deployment revision
   --trace-id <id>                 trace correlation label
 
-Validation and planning:
+Validation, planning and status:
   --dry-run                       preview up without applying migrations
-  --format <text|json>            validation, plan or preflight output, default text
-  --strict                        fail on warnings as well as errors`)
+  --format <text|json>            output format, default text
+  --verbose                       include latest audit events in status
+  --strict                        fail on warnings, or on inconsistent/incomplete status`)
 }
 
 func writef(writer io.Writer, format string, args ...any) {

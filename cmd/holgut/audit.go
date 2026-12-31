@@ -70,9 +70,9 @@ func (a app) databaseError(operation string, err error) {
 	writef(a.stderr, "%s: %s\n", message, code)
 }
 
-func (a app) runStatus(ctx context.Context, m migrator, verbose bool, format string) int {
+func (a app) runStatus(ctx context.Context, m migrator, verbose, strict bool, format string) int {
 	read := m.Status
-	if verbose {
+	if verbose || strict {
 		read = m.StatusVerbose
 	}
 	rows, err := read(ctx)
@@ -80,9 +80,16 @@ func (a app) runStatus(ctx context.Context, m migrator, verbose bool, format str
 		a.databaseError("status failed", err)
 		return exitError
 	}
+	var checkErr error
+	if strict {
+		checkErr = holgut.CheckStatus(rows)
+	}
 	// Older histories may contain arbitrary error messages. Never replay them.
 	for i := range rows {
 		rows[i].ErrorMessage = audit.SafeStoredCode(rows[i].ErrorMessage)
+		if !verbose {
+			rows[i].LatestEvent = nil
+		}
 	}
 	switch {
 	case format == "json":
@@ -94,6 +101,10 @@ func (a app) runStatus(ctx context.Context, m migrator, verbose bool, format str
 	}
 	if err != nil {
 		writef(a.stderr, "print status: %v\n", err)
+		return exitError
+	}
+	if checkErr != nil {
+		writef(a.stderr, "strict status failed: %v\n", checkErr)
 		return exitError
 	}
 	return exitSuccess
