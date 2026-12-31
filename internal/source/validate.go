@@ -6,21 +6,28 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
-// Finding describes a file-level or structural problem, not the SQL contents.
+// Finding describes a structural or safety problem without quoting SQL contents.
 type Finding struct {
-	Path     string `json:"path"`
-	Line     int    `json:"line"`
-	Column   int    `json:"column"`
-	Code     string `json:"code"`
-	Severity string `json:"severity"`
-	Message  string `json:"message"`
-	cause    error
+	Path      string           `json:"path"`
+	Line      int              `json:"line"`
+	Column    int              `json:"column"`
+	Code      string           `json:"code"`
+	Severity  string           `json:"severity"`
+	Direction domain.Direction `json:"direction,omitempty"`
+	Message   string           `json:"message"`
+	cause     error
 }
 
 func (f Finding) Error() string {
-	return fmt.Sprintf("%s:%d:%d: %s %s: %s", f.Path, f.Line, f.Column, f.Severity, f.Code, f.Message)
+	direction := ""
+	if f.Direction != "" {
+		direction = " [" + string(f.Direction) + "]"
+	}
+	return fmt.Sprintf("%s:%d:%d: %s %s%s: %s", f.Path, f.Line, f.Column, f.Severity, f.Code, direction, f.Message)
 }
 
 func (f Finding) Unwrap() error { return f.cause }

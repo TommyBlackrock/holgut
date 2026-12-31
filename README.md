@@ -217,8 +217,54 @@ Use the built binary in CI to preserve exit codes. Warnings alone return
 strict-mode warnings return `1`. Invalid arguments or configuration return
 `2` with a diagnostic on stderr. Strict mode does not change the report.
 
-This is a structural check, not a PostgreSQL syntax checker. It does not assess
-destructive SQL or compare files against applied checksums and database history.
+## SQL Safety Rules
+
+`validate` checks both directions. Each SQL finding includes the file, line,
+column, rule code, severity and direction (`up` or `down`). For example:
+
+```text
+migrations/20260701153000_init_schema.sql:8:1: warn HG001_DROP_TABLE [down]: DROP TABLE removes the table and its data; verify the recovery plan
+```
+
+| Code | What triggers it |
+| --- | --- |
+| `HG001_DROP_TABLE` | Dropping a table |
+| `HG002_ALTER_TYPE` | Changing a column type, which may rewrite the table |
+| `HG003_DROP_COLUMN` | Removing a column |
+| `HG004_TRUNCATE` | Truncating a table |
+| `HG005_UPDATE_WITHOUT_WHERE` | An update without an outer `WHERE` |
+| `HG006_DELETE_WITHOUT_WHERE` | A delete without an outer `WHERE` |
+| `HG007_CREATE_INDEX` | Creating an index without `CONCURRENTLY` |
+| `HG008_NOT_NULL` | Adding a non-null column or setting `NOT NULL` |
+| `HG009_EXCLUSIVE_LOCK` | An explicit `LOCK` using the default or `ACCESS EXCLUSIVE` mode |
+| `HG010_TRANSACTION_CONTROL` | Taking over Holgut's transaction (error) |
+
+**Warnings** are advisory. Use `validate --strict` in CI to fail on them.
+To acknowledge an intentional warning, specify the exact file name, direction,
+warning code and a non-empty reason in the YAML config. This applies to every
+occurrence of that rule in the selected section.
+
+```yaml
+safety_exceptions:
+  - file: 20260701153000_init_schema.sql
+    direction: down
+    code: HG001_DROP_TABLE
+    reason: "Rollback removes the users table created by this migration."
+```
+
+**Transaction control** cannot be suppressed. Holgut rejects top-level
+`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` and
+`PREPARE TRANSACTION`. Savepoints and `ROLLBACK TO` are allowed.
+`up` checks all pending Up sections before executing the first migration.
+`down` checks the selected Down section. `redo` checks both before rolling back.
+A blocked plan does not mark a version as failed. The Go API returns an error
+matching `errors.Is(err, holgut.ErrTransactionControl)`.
+
+These are static checks, not a PostgreSQL syntax checker or a sandbox. They
+do not inspect dynamic SQL or quoted function bodies, determine whether a
+`WHERE` is selective, predict lock duration, or compare files with database
+history. Holgut never rewrites SQL. A concurrent index build still requires
+execution outside the migration transaction, which Holgut does not yet support.
 
 ## Go Migrations
 
@@ -280,6 +326,8 @@ CREATE TABLE users (
 ```
 
 Go migrations run inside the same transaction and version-table flow as SQL migrations.
+Callbacks must not commit, roll back, or issue transaction-control SQL. Return
+an error to request rollback. Offline validation does not inspect Go code.
 
 ## Configuration
 
@@ -450,6 +498,7 @@ internal/engine             Migration planning and execution engine
 internal/generator          Migration file generator
 internal/source             SQL and Go migration sources, offline SQL validation
 internal/sqlparser          SQL migration section parser
+internal/sqlsafety          SQL risk warnings and transaction boundary checks
 pkg/holgut                  Public Go API
 test/integration            PostgreSQL integration tests
 ```

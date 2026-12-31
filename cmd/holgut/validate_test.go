@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
@@ -44,6 +45,52 @@ func TestValidateOffline(t *testing.T) {
 	want := path + ":2:9: error HG_UTF8: invalid UTF-8 encoding\nfiles: 1, errors: 1, warnings: 0\n"
 	if code != exitError || out != want || diag != "" {
 		t.Fatalf("override: exit %d, stdout %q, stderr %q", code, out, diag)
+	}
+}
+
+func TestValidateSafetyExceptions(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const file = "20261231000001_users.sql"
+	const second = "20261231000002_items.sql"
+	const up = "-- +holgut Up\nCREATE TABLE users(id int);\n"
+	const down = "-- +holgut Down\nDROP TABLE users;"
+	write(file, up+down)
+	args := []string{"validate", "--dir", dir}
+	code, out, diag := runOffline(t, args...)
+	if code != exitSuccess || diag != "" || !strings.Contains(out, file+":4:1: warn HG001_DROP_TABLE [down]:") {
+		t.Fatalf("warning: %d, %q, %q", code, out, diag)
+	}
+	args = append(args, "--strict", "--format=json")
+	if code, _, _ = runOffline(t, args...); code != exitError {
+		t.Fatalf("strict: code %d", code)
+	}
+	write("holgut.yaml", "safety_exceptions:\n  - file: "+file+"\n    direction: down\n    code: HG001_DROP_TABLE\n    reason: Undo table creation\n")
+	args = append(args, "--config", filepath.Join(dir, "holgut.yaml"))
+	code, out, diag = runOffline(t, args...)
+	if code != exitSuccess || diag != "" || out != "{\"files\":1,\"errors\":0,\"warnings\":0,\"findings\":[]}\n" {
+		t.Fatalf("approved warning: %d, %q, %q", code, out, diag)
+	}
+	write(file, "-- +holgut Up\nDROP TABLE t;\n"+down+"\nCOMMIT;")
+	write(second, up+down)
+	code, out, diag = runOffline(t, args...)
+	var report struct {
+		Errors, Warnings int
+		Findings         []struct{ Direction, Code, Path string }
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	if code != exitError || diag != "" || report.Errors != 1 || report.Warnings != 2 ||
+		len(report.Findings) != 3 || report.Findings[0].Direction != "up" ||
+		report.Findings[1].Code != "HG010_TRANSACTION_CONTROL" || report.Findings[1].Direction != "down" ||
+		filepath.Base(report.Findings[2].Path) != second {
+		t.Fatalf("exception scope: %d, %q, %q", code, out, diag)
 	}
 }
 

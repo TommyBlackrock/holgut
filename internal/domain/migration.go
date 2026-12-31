@@ -28,6 +28,8 @@ type Migration struct {
 	Checksum string
 	UpSQL    string
 	DownSQL  string
-	UpFunc   MigrationFunc
-	DownFunc MigrationFunc
+	// Safety checks apply only to planned directions, not to status or unrelated versions.
+	UpBlocked, DownBlocked error
+	UpFunc                 MigrationFunc
+	DownFunc               MigrationFunc
 }

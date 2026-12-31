@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 const (
@@ -42,6 +44,20 @@ func Parse(input string) (Sections, error) {
 
 // Inspect returns all structural problems without splitting SQL statements.
 func Inspect(input string) (Sections, []Problem) {
+	return InspectStatements(input, nil)
+}
+
+// Token holds an unquoted keyword or punctuation and one-based source coordinates.
+// Quoted identifiers and literal values are represented by a placeholder.
+type Token struct {
+	Text         string
+	Line, Column int
+}
+
+// InspectStatements exposes a temporary token slice for static checks only.
+// INSERT and VALUES are represented by their leading command.
+// Execution always uses the original section, never the token stream.
+func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sections, []Problem) {
 	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
 	var problems []Problem
 	add := func(line int, code, message string) {
@@ -51,11 +67,19 @@ func Inspect(input string) (Sections, []Problem) {
 	}
 
 	var state lexicalState
+	var direction domain.Direction
+	var statement statementTokens
+	flush := func() {
+		if visit != nil && len(statement.tokens) != 0 {
+			visit(direction, statement.tokens)
+		}
+		statement = statementTokens{tokens: statement.tokens[:0]}
+	}
 	var up, down int
 	var before, upSQL, downSQL bool
 	for i, line := range lines {
 		n := i + 1
-		if state.outside() {
+		if state.outside() && statement.atomicDepth == 0 {
 			switch strings.TrimSpace(line) {
 			case "":
 				continue
@@ -64,6 +88,7 @@ func Inspect(input string) (Sections, []Problem) {
 					add(n, "HG_DUPLICATE_UP", "duplicate "+upDirective+" directive")
 				} else {
 					up = n
+					direction = domain.DirectionUp
 				}
 				continue
 			case downDirective:
@@ -73,13 +98,28 @@ func Inspect(input string) (Sections, []Problem) {
 				case down != 0:
 					add(n, "HG_DUPLICATE_DOWN", "duplicate "+downDirective+" directive")
 				default:
+					flush()
 					down = n
+					direction = domain.DirectionDown
 				}
 				continue
 			}
 		}
 
-		if !state.scan(line) {
+		var emit func(int, string)
+		if direction != "" {
+			offset, column := 0, 1
+			emit = func(start int, text string) {
+				if text == ";" && statement.atomicDepth == 0 {
+					flush()
+					return
+				}
+				column += utf8.RuneCountInString(line[offset:start])
+				offset = start
+				statement.add(Token{text, n, column})
+			}
+		}
+		if !state.scan(line, emit) {
 			continue
 		}
 		switch {
@@ -93,6 +133,7 @@ func Inspect(input string) (Sections, []Problem) {
 		}
 	}
 
+	flush()
 	if up == 0 {
 		add(1, "HG_MISSING_UP", "missing "+upDirective+" directive")
 	} else if !upSQL {

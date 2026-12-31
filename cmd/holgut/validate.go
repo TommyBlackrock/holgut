@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
+	"slices"
 
 	"github.com/TommyBlackrock/holgut/internal/config"
 	"github.com/TommyBlackrock/holgut/internal/source"
@@ -53,6 +55,20 @@ func (a app) runValidate(ctx context.Context, args []string) int {
 	if err != nil {
 		writef(a.stderr, "validate: %v\n", err)
 		return exitError
+	}
+	if len(cfg.SafetyExceptions) > 0 {
+		report.Findings = slices.DeleteFunc(report.Findings, func(f source.Finding) bool {
+			if f.Severity != "warn" {
+				return false
+			}
+			for _, ex := range cfg.SafetyExceptions {
+				if ex.Code == f.Code && ex.Direction == f.Direction && ex.File == filepath.Base(f.Path) {
+					report.Warnings--
+					return true
+				}
+			}
+			return false
+		})
 	}
 	if err := writeValidation(a.stdout, format, report); err != nil {
 		writef(a.stderr, "write validation report: %v\n", err)

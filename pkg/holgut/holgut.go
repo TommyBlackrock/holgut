@@ -11,6 +11,7 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/TommyBlackrock/holgut/internal/source"
+	"github.com/TommyBlackrock/holgut/internal/sqlsafety"
 )
 
 const (
@@ -24,6 +25,8 @@ var (
 	ErrInvalidAdvisoryLockTimeout = errors.New("advisory lock timeout must not be negative")
 	// ErrAdvisoryLockTimeout also matches context.DeadlineExceeded when returned by a migration.
 	ErrAdvisoryLockTimeout = postgres.ErrAdvisoryLockTimeout
+	// ErrTransactionControl identifies SQL that would override Holgut's transaction.
+	ErrTransactionControl = sqlsafety.ErrTransactionControl
 )
 
 type Options struct {

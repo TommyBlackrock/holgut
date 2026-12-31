@@ -15,6 +15,7 @@ import (
 
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/sqlparser"
+	"github.com/TommyBlackrock/holgut/internal/sqlsafety"
 )
 
 var bomPrefix = []byte("\xef\xbb\xbf")
@@ -41,17 +42,34 @@ func NewSQL(dir string, allowNonUTF8 bool) *SQLSource {
 func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
 	migrations := make([]domain.Migration, 0)
 	err := s.walk(ctx, func(file sqlFile) error {
-		if len(file.problems) > 0 {
-			return file.problems[0]
+		var upBlocked, downBlocked error
+		for _, f := range file.problems {
+			if f.Severity != "error" {
+				continue
+			}
+			switch f.Direction {
+			case domain.DirectionUp:
+				if upBlocked == nil {
+					upBlocked = f
+				}
+			case domain.DirectionDown:
+				if downBlocked == nil {
+					downBlocked = f
+				}
+			default:
+				return f
+			}
 		}
 		sum := sha256.Sum256(file.data)
 		migrations = append(migrations, domain.Migration{
-			Version:  file.version,
-			Name:     file.name,
-			Type:     domain.MigrationTypeSQL,
-			Checksum: hex.EncodeToString(sum[:]),
-			UpSQL:    file.sections.Up,
-			DownSQL:  file.sections.Down,
+			Version:     file.version,
+			Name:        file.name,
+			Type:        domain.MigrationTypeSQL,
+			Checksum:    hex.EncodeToString(sum[:]),
+			UpSQL:       file.sections.Up,
+			DownSQL:     file.sections.Down,
+			UpBlocked:   upBlocked,
+			DownBlocked: downBlocked,
 		})
 		return nil
 	})
@@ -147,7 +165,19 @@ func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
 			f.problem(line, column, "HG_UTF8", "invalid UTF-8 encoding", ErrInvalidMigrationFile)
 		}
 	}
-	sections, problems := sqlparser.Inspect(string(body))
+	sections, problems := sqlparser.InspectStatements(string(body), func(direction domain.Direction, tokens []sqlparser.Token) {
+		sqlsafety.Check(tokens, func(at sqlparser.Token, code, message string) {
+			finding := Finding{
+				Path: f.path, Line: at.Line, Column: at.Column, Direction: direction,
+				Code: code, Severity: "warn", Message: message,
+			}
+			if code == sqlsafety.TransactionControl {
+				finding.Severity = "error"
+				finding.cause = sqlsafety.ErrTransactionControl
+			}
+			f.problems = append(f.problems, finding)
+		})
+	})
 	for _, p := range problems {
 		f.problem(p.Line, p.Column, p.Code, p.Message, p)
 	}

@@ -87,6 +87,13 @@ func up(ctx context.Context, store Store, migrations []domain.Migration, applied
 
 	report.Planned = pending
 
+	// Preflight the entire plan before committing the first version.
+	for _, migration := range pending {
+		if migration.UpBlocked != nil {
+			return report, migration.UpBlocked
+		}
+	}
+
 	for _, migration := range pending {
 		startedAt := time.Now()
 
@@ -127,6 +134,10 @@ func down(ctx context.Context, store Store, migrations []domain.Migration, appli
 
 	report.Planned = []domain.Migration{migration}
 
+	if migration.DownBlocked != nil {
+		return report, migration.DownBlocked
+	}
+
 	startedAt := time.Now()
 
 	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
@@ -164,6 +175,11 @@ func redo(ctx context.Context, store Store, migrations []domain.Migration, appli
 	}
 
 	report.Planned = []domain.Migration{migration}
+
+	// Do not roll back a working version if its reapplication is blocked.
+	if err := errors.Join(migration.DownBlocked, migration.UpBlocked); err != nil {
+		return report, err
+	}
 
 	downStartedAt := time.Now()
 	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {

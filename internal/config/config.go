@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
+	"github.com/TommyBlackrock/holgut/internal/sqlsafety"
 )
 
 const (
@@ -51,6 +55,15 @@ type Config struct {
 	ConfigPath          string
 	AdvisoryLockTimeout time.Duration
 	ValidateUTF8        bool
+	SafetyExceptions    []SafetyException
+}
+
+// SafetyException acknowledges a warning in one direction of one file.
+type SafetyException struct {
+	File      string           `yaml:"file"`
+	Direction domain.Direction `yaml:"direction"`
+	Code      string           `yaml:"code"`
+	Reason    string           `yaml:"reason"`
 }
 
 // LoadOptions controls how Config is loaded.
@@ -63,11 +76,12 @@ type LoadOptions struct {
 }
 
 type fileConfig struct {
-	DSN                 *string `yaml:"dsn"`
-	MigrationsDir       *string `yaml:"migrations_dir"`
-	MigrationsType      *string `yaml:"migrations_type"`
-	AdvisoryLockTimeout *string `yaml:"advisory_lock_timeout"`
-	ValidateUTF8        *bool   `yaml:"validate_utf8"`
+	SafetyExceptions    []SafetyException `yaml:"safety_exceptions"`
+	DSN                 *string           `yaml:"dsn"`
+	MigrationsDir       *string           `yaml:"migrations_dir"`
+	MigrationsType      *string           `yaml:"migrations_type"`
+	AdvisoryLockTimeout *string           `yaml:"advisory_lock_timeout"`
+	ValidateUTF8        *bool             `yaml:"validate_utf8"`
 }
 
 type flagValues struct {
@@ -199,6 +213,7 @@ func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, b
 	if fileCfg.ValidateUTF8 != nil {
 		cfg.ValidateUTF8 = *fileCfg.ValidateUTF8
 	}
+	cfg.SafetyExceptions = fileCfg.SafetyExceptions
 
 	return nil
 }
@@ -237,6 +252,20 @@ func validate(cfg Config, requireDSN bool) error {
 
 	if requireDSN && strings.TrimSpace(cfg.DSN) == "" {
 		return ErrMissingDSN
+	}
+
+	for i, exception := range cfg.SafetyExceptions {
+		switch {
+		case filepath.Base(exception.File) != exception.File || !strings.HasSuffix(exception.File, ".sql") ||
+			strings.ContainsAny(exception.File, "*?[]\\"):
+			return fmt.Errorf("safety_exceptions[%d]: expected a single SQL filename", i)
+		case exception.Direction != domain.DirectionUp && exception.Direction != domain.DirectionDown:
+			return fmt.Errorf("safety_exceptions[%d]: direction must be up or down", i)
+		case !sqlsafety.IsWarning(exception.Code):
+			return fmt.Errorf("safety_exceptions[%d]: expected a suppressible SQL warning code", i)
+		case strings.TrimSpace(exception.Reason) == "":
+			return fmt.Errorf("safety_exceptions[%d]: a reason is required", i)
+		}
 	}
 
 	return nil
