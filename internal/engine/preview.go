@@ -2,19 +2,33 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
+
+var ErrPreflight = errors.New("migration target failed preflight")
 
 // History describes one consistent read of the target and its applied versions.
 type History struct {
 	Database        string
 	Schema          string
+	Role            string
 	SearchPath      []string
 	HasHistory      bool
 	UntrackedSchema bool
+	WriteIssues     []string
 	Applied         []domain.VersionRecord
+}
+
+// CheckWrite is deliberately separate: read-only clients may still preview Up.
+func (h History) CheckWrite() error {
+	if len(h.WriteIssues) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: role %q, schema %q: %s", ErrPreflight, h.Role, h.Schema, strings.Join(h.WriteIssues, "; "))
 }
 
 type Plan struct {

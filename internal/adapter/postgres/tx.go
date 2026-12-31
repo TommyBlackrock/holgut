@@ -13,14 +13,16 @@ import (
 
 var (
 	_ engine.Store   = (*Store)(nil)
+	_ engine.Writer  = (*writer)(nil)
 	_ engine.TxStore = (*txStore)(nil)
 )
 
 type txStore struct {
-	tx *sql.Tx
+	tx    *sql.Tx
+	table string
 }
 
-func (s *Store) WithTx(ctx context.Context, fn func(context.Context, engine.TxStore) error) (err error) {
+func (s *writer) WithTx(ctx context.Context, fn func(context.Context, engine.TxStore) error) (err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
@@ -37,7 +39,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(context.Context, engine.TxSt
 		}
 	}()
 
-	if err := fn(ctx, &txStore{tx: tx}); err != nil {
+	if err := fn(ctx, &txStore{tx: tx, table: s.table}); err != nil {
 		return err
 	}
 
@@ -52,7 +54,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(context.Context, engine.TxSt
 
 func (s *txStore) MarkApplied(ctx context.Context, migration domain.Migration, duration time.Duration) error {
 	const query = `
-INSERT INTO holgut_schema_migrations (
+INSERT INTO %s (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
 ) VALUES (
     $1, $2, $3, $4, $5, $5, $6, ''
@@ -71,7 +73,7 @@ ON CONFLICT (version) DO UPDATE SET
 
 	if _, err := s.tx.ExecContext(
 		ctx,
-		query,
+		fmt.Sprintf(query, s.table),
 		migration.Version,
 		migration.Name,
 		migration.Checksum,
@@ -87,7 +89,7 @@ ON CONFLICT (version) DO UPDATE SET
 
 func (s *txStore) MarkRolledBack(ctx context.Context, migration domain.Migration, duration time.Duration) error {
 	const query = `
-INSERT INTO holgut_schema_migrations (
+INSERT INTO %s (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
 ) VALUES (
     $1, $2, $3, $4, NULL, $5, $6, ''
@@ -106,7 +108,7 @@ ON CONFLICT (version) DO UPDATE SET
 
 	if _, err := s.tx.ExecContext(
 		ctx,
-		query,
+		fmt.Sprintf(query, s.table),
 		migration.Version,
 		migration.Name,
 		migration.Checksum,
@@ -120,7 +122,7 @@ ON CONFLICT (version) DO UPDATE SET
 	return nil
 }
 
-func (s *Store) MarkFailed(
+func (s *writer) MarkFailed(
 	ctx context.Context,
 	migration domain.Migration,
 	cause error,
@@ -128,7 +130,7 @@ func (s *Store) MarkFailed(
 ) error {
 	// A failed Down or a lost commit acknowledgement must not erase an applied version.
 	const query = `
-INSERT INTO holgut_schema_migrations (
+INSERT INTO %s AS history (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
 ) VALUES (
     $1, $2, $3, $4, NULL, $5, $6, $7
@@ -140,7 +142,7 @@ ON CONFLICT (version) DO UPDATE SET
     updated_at = EXCLUDED.updated_at,
     duration_ms = EXCLUDED.duration_ms,
     error_message = EXCLUDED.error_message
-WHERE holgut_schema_migrations.status <> 'applied';
+WHERE history.status <> 'applied';
 `
 
 	message := ""
@@ -150,7 +152,7 @@ WHERE holgut_schema_migrations.status <> 'applied';
 
 	if _, err := s.db.ExecContext(
 		ctx,
-		query,
+		fmt.Sprintf(query, s.table),
 		migration.Version,
 		migration.Name,
 		migration.Checksum,

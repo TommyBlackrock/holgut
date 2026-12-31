@@ -33,12 +33,12 @@ func TestEngineLockErrors(t *testing.T) {
 			recorder.calls = nil
 			locker.acquireErr = nil
 			locker.releaseErr = errors.New("unlock failed")
-			locker.store = &fakeStore{recorder: recorder, ensureErr: context.Canceled}
+			locker.store = &fakeStore{recorder: recorder, prepareErr: context.Canceled}
 			_, err := tc.run(e, t.Context())
 			if !errors.Is(err, context.Canceled) || !errors.Is(err, locker.releaseErr) {
 				t.Fatalf("expected both cancellation and unlock errors, got %v", err)
 			}
-			want := []string{"source.all", "lock.acquire", "store.ensure_version_table", "lock.release"}
+			want := []string{"source.all", "lock.acquire", "store.prepare", "lock.release"}
 			if !slices.Equal(recorder.calls, want) {
 				t.Fatalf("calls = %v, want %v", recorder.calls, want)
 			}
@@ -60,7 +60,7 @@ func TestRedoPreflightsUpBeforeRollingBack(t *testing.T) {
 	if !errors.Is(err, blocked) || len(report.RolledBack) != 0 {
 		t.Fatalf("Redo() = %+v, %v", report, err)
 	}
-	want := []string{"source.all", "lock.acquire", "store.ensure_version_table", "store.applied_versions", "lock.release"}
+	want := []string{"source.all", "lock.acquire", "store.prepare", "store.applied_versions", "lock.release"}
 	if !slices.Equal(recorder.calls, want) {
 		t.Fatalf("unexpected side effects: %v", recorder.calls)
 	}
@@ -110,7 +110,7 @@ func TestEngineUpAppliesPendingMigrations(t *testing.T) {
 	wantCalls := []string{
 		"source.all",
 		"lock.acquire",
-		"store.ensure_version_table",
+		"store.prepare",
 		"store.applied_versions",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:up",
@@ -178,7 +178,7 @@ func TestEngineUpMarksFailedAndStopsWhenMigrationFails(t *testing.T) {
 	wantCalls := []string{
 		"source.all",
 		"lock.acquire",
-		"store.ensure_version_table",
+		"store.prepare",
 		"store.applied_versions",
 		"store.with_tx.begin",
 		"tx.exec:20260701120001:up",
@@ -242,7 +242,7 @@ func TestEngineDownRollsBackLatestAppliedMigration(t *testing.T) {
 	wantCalls := []string{
 		"source.all",
 		"lock.acquire",
-		"store.ensure_version_table",
+		"store.prepare",
 		"store.applied_versions",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
@@ -311,7 +311,7 @@ func TestEngineDownMarksFailedWhenRollbackMigrationFails(t *testing.T) {
 	wantCalls := []string{
 		"source.all",
 		"lock.acquire",
-		"store.ensure_version_table",
+		"store.prepare",
 		"store.applied_versions",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
@@ -376,7 +376,7 @@ func TestEngineRedoRollsBackAndAppliesLatestMigration(t *testing.T) {
 	wantCalls := []string{
 		"source.all",
 		"lock.acquire",
-		"store.ensure_version_table",
+		"store.prepare",
 		"store.applied_versions",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
@@ -556,7 +556,6 @@ func TestEngineStatusReturnsMergedStatusRows(t *testing.T) {
 
 	wantCalls := []string{
 		"source.all",
-		"store.ensure_version_table",
 		"store.all_versions",
 	}
 
@@ -587,7 +586,6 @@ func TestEngineDBVersionReturnsCurrentVersion(t *testing.T) {
 	}
 
 	wantCalls := []string{
-		"store.ensure_version_table",
 		"store.db_version",
 	}
 
@@ -629,7 +627,7 @@ type fakeStore struct {
 	dbVersion string
 
 	dbVersionErr    error
-	ensureErr       error
+	prepareErr      error
 	allErr          error
 	appliedErr      error
 	withTxErr       error
@@ -662,9 +660,9 @@ func (s *fakeStore) ReadHistory(context.Context) (History, error) {
 	return s.history, s.appliedErr
 }
 
-func (s *fakeStore) EnsureVersionTable(ctx context.Context) error {
-	s.recorder.add("store.ensure_version_table")
-	return s.ensureErr
+func (s *fakeStore) Prepare(context.Context) (Writer, error) {
+	s.recorder.add("store.prepare")
+	return s, s.prepareErr
 }
 
 func (s *fakeStore) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {

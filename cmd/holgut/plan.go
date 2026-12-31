@@ -13,10 +13,16 @@ import (
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
 )
 
-func (a app) runPlan(ctx context.Context, m migrator, format string, strict bool, exceptions []config.SafetyException) int {
-	plan, err := m.Plan(ctx)
-	if err != nil && !errors.Is(err, holgut.ErrTransactionControl) {
-		writef(a.stderr, "plan failed: %v\n", err)
+func (a app) runPlan(ctx context.Context, m migrator, command, format string, strict bool, exceptions []config.SafetyException) int {
+	preview := m.Plan
+	label := "plan"
+	if command == "preflight" {
+		preview = m.Preflight
+		label = command
+	}
+	plan, err := preview(ctx)
+	if err != nil && !errors.Is(err, holgut.ErrTransactionControl) && plan.Preflight == nil {
+		writef(a.stderr, "%s failed: %v\n", label, err)
 		return exitError
 	}
 
@@ -33,7 +39,7 @@ func (a app) runPlan(ctx context.Context, m migrator, format string, strict bool
 		}
 	}
 	if writeErr := writePlan(a.stdout, format, plan); writeErr != nil {
-		writef(a.stderr, "write plan: %v\n", writeErr)
+		writef(a.stderr, "write %s: %v\n", label, writeErr)
 		return exitError
 	}
 	if err != nil || strict && hasWarnings {
@@ -53,6 +59,12 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 		plan.Database, plan.Schema, strings.Join(plan.SearchPath, ", "))
 	if !plan.HasHistory {
 		writeln(out, "migration history: absent")
+	}
+	if check := plan.Preflight; check != nil {
+		writef(out, "role: %s, history write issues: %d\n", check.Role, len(check.WriteIssues))
+		for _, issue := range check.WriteIssues {
+			writef(out, "error: %s\n", issue)
+		}
 	}
 	if plan.UntrackedSchema {
 		writeln(out, "warn: target schema contains objects but no migration history; no baseline assumed")

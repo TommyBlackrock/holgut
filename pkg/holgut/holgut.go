@@ -27,6 +27,8 @@ var (
 	ErrAdvisoryLockTimeout = postgres.ErrAdvisoryLockTimeout
 	// ErrTransactionControl identifies SQL that would override Holgut's transaction.
 	ErrTransactionControl = sqlsafety.ErrTransactionControl
+	// ErrPreflight identifies a target unsuitable for Holgut's migration history.
+	ErrPreflight = engine.ErrPreflight
 	// Plan and Up apply the same migration history checks.
 	ErrChangedMigration    = engine.ErrChangedMigration
 	ErrOrphanedMigration   = engine.ErrOrphanedMigration
@@ -34,9 +36,12 @@ var (
 )
 
 type Options struct {
-	MigrationsDir  string
-	AllowNonUTF8   bool
-	AdvisoryLockID int64
+	// Optional exact names checked before reading or creating migration history.
+	ExpectedDatabase string
+	ExpectedSchema   string
+	MigrationsDir    string
+	AllowNonUTF8     bool
+	AdvisoryLockID   int64
 	// AdvisoryLockTimeout limits pool checkout and lock acquisition, not migration execution.
 	// Zero uses DefaultAdvisoryLockTimeout.
 	AdvisoryLockTimeout time.Duration
@@ -110,8 +115,9 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 
 	opts = opts.withDefaults()
 
-	store := postgres.NewStore(db)
-	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout)
+	expected := postgres.Target{Database: opts.ExpectedDatabase, Schema: opts.ExpectedSchema}
+	store := postgres.NewStore(db, expected)
+	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout, expected)
 
 	return &Migrator{
 		engine: engine.New(migrationSource, store, locker),

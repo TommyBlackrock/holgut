@@ -98,6 +98,9 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		if opts.MigrationsDir != "./custom" {
 			t.Fatalf("MigrationsDir = %q, want ./custom", opts.MigrationsDir)
 		}
+		if opts.ExpectedDatabase != "db" || opts.ExpectedSchema != "app" {
+			t.Fatalf("unexpected target %q.%q", opts.ExpectedDatabase, opts.ExpectedSchema)
+		}
 		if !opts.AllowNonUTF8 {
 			t.Fatal("AllowNonUTF8 = false, want true")
 		}
@@ -119,6 +122,7 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		"up",
 		"--dsn", "postgres://db",
 		"--dir", "./custom",
+		"--expect-database", "db", "--expect-schema", "app",
 		"--validate-utf8=false",
 		"--advisory-lock-timeout", "750ms",
 	})
@@ -246,6 +250,7 @@ type fakeMigrator struct {
 	plan                           holgut.Plan
 	planErr                        error
 	planCalls, upCalls, closeCalls int
+	preflightCalls                 int
 	upReport                       holgut.Report
 	downReport                     holgut.Report
 	redoReport                     holgut.Report
@@ -261,6 +266,11 @@ type fakeMigrator struct {
 
 func (m *fakeMigrator) Plan(context.Context) (holgut.Plan, error) {
 	m.planCalls++
+	return m.plan, m.planErr
+}
+
+func (m *fakeMigrator) Preflight(context.Context) (holgut.Plan, error) {
+	m.preflightCalls++
 	return m.plan, m.planErr
 }
 

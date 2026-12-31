@@ -81,6 +81,10 @@ func TestNilMigratorMethodsReturnError(t *testing.T) {
 		t.Fatalf("Plan() error = %v, want ErrNilMigrator", err)
 	}
 
+	if _, err := migrator.Preflight(t.Context()); !errors.Is(err, ErrNilMigrator) {
+		t.Fatalf("Preflight() error = %v, want ErrNilMigrator", err)
+	}
+
 	if _, err := migrator.Up(context.Background()); !errors.Is(err, ErrNilMigrator) {
 		t.Fatalf("Up() error = %v, want ErrNilMigrator", err)
 	}

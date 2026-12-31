@@ -2,20 +2,28 @@ package holgut
 
 import (
 	"context"
+	"errors"
 
 	"github.com/TommyBlackrock/holgut/internal/engine"
 )
 
 // Plan is a read-only snapshot, not an executable or cached migration plan.
 type Plan struct {
-	Database        string     `json:"database"`
-	Schema          string     `json:"schema"`
-	SearchPath      []string   `json:"search_path"`
-	HasHistory      bool       `json:"has_history"`
-	UntrackedSchema bool       `json:"untracked_schema"`
-	CurrentVersion  string     `json:"current_version"`
-	TargetVersion   string     `json:"target_version"`
-	Pending         []PlanStep `json:"pending"`
+	Database        string           `json:"database"`
+	Schema          string           `json:"schema"`
+	SearchPath      []string         `json:"search_path"`
+	HasHistory      bool             `json:"has_history"`
+	UntrackedSchema bool             `json:"untracked_schema"`
+	CurrentVersion  string           `json:"current_version"`
+	TargetVersion   string           `json:"target_version"`
+	Pending         []PlanStep       `json:"pending"`
+	Preflight       *PreflightReport `json:"preflight,omitempty"`
+}
+
+// PreflightReport checks Holgut's history requirements, not arbitrary migration SQL.
+type PreflightReport struct {
+	Role        string   `json:"role"`
+	WriteIssues []string `json:"write_issues"`
 }
 
 // PlanStep describes a pending migration without the SQL body or Go callback.
@@ -41,6 +49,17 @@ type PlanFinding struct {
 // Plan previews Up without executing migrations or creating history. If a
 // transaction-control statement blocks execution, the plan accompanies the error.
 func (m *Migrator) Plan(ctx context.Context) (Plan, error) {
+	return m.preview(ctx, false)
+}
+
+// Preflight previews Up and checks the current role's ability to maintain
+// migration history without attempting writes. A readable plan accompanies
+// ErrPreflight when the read succeeded but the write checks failed.
+func (m *Migrator) Preflight(ctx context.Context) (Plan, error) {
+	return m.preview(ctx, true)
+}
+
+func (m *Migrator) preview(ctx context.Context, preflight bool) (Plan, error) {
 	if m == nil || m.engine == nil {
 		return Plan{}, ErrNilMigrator
 	}
@@ -48,7 +67,17 @@ func (m *Migrator) Plan(ctx context.Context) (Plan, error) {
 	if err != nil && plan.Pending == nil {
 		return Plan{}, err
 	}
-	return publicPlan(plan), err
+	result := publicPlan(plan)
+	if preflight {
+		result.Preflight = &PreflightReport{
+			Role:        plan.History.Role,
+			WriteIssues: append([]string{}, plan.History.WriteIssues...),
+		}
+		if writeErr := plan.History.CheckWrite(); writeErr != nil {
+			err = errors.Join(err, writeErr)
+		}
+	}
+	return result, err
 }
 
 func publicPlan(p engine.Plan) Plan {

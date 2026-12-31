@@ -39,8 +39,8 @@ func runPreview(t *testing.T, m *fakeMigrator, args ...string) (int, string, str
 		return m, nil
 	}
 	code := app.run(t.Context(), append(args, "--dsn", "private-target"))
-	if m.planCalls != 1 || m.upCalls != 0 || m.closeCalls != 1 {
-		t.Fatalf("%v: Plan=%d Up=%d Close=%d", args, m.planCalls, m.upCalls, m.closeCalls)
+	if m.planCalls+m.preflightCalls != 1 || (m.preflightCalls == 1) != (args[0] == "preflight") || m.upCalls != 0 || m.closeCalls != 1 {
+		t.Fatalf("%v: Plan=%d Preflight=%d Up=%d Close=%d", args, m.planCalls, m.preflightCalls, m.upCalls, m.closeCalls)
 	}
 	if strings.Contains(stdout.String()+stderr.String(), "private-target") {
 		t.Fatal("DSN leaked")
@@ -122,6 +122,8 @@ func TestPlanFailures(t *testing.T) {
 
 func TestPlanUsageBeforeOpen(t *testing.T) {
 	for _, args := range [][]string{
+		{"preflight"}, {"preflight", "--dsn", "db", "--format", "xml"},
+		{"preflight", "--dsn", "db", "--dry-run"}, {"preflight", "--dsn", "db", "--expect-schema="},
 		{"plan"}, {"up", "--dry-run"}, {"plan", "--dsn", "db", "extra"},
 		{"plan", "--dsn", "db", "--format", "help"}, {"up", "--dsn", "db", "--dry-run=false"},
 		{"up", "--dsn", "db", "--dry-run", "--format", "xml"},
@@ -133,6 +135,35 @@ func TestPlanUsageBeforeOpen(t *testing.T) {
 		if code != exitUsage || out != "" || diag == "" {
 			t.Errorf("%v: %d %q %q", args, code, out, diag)
 		}
+	}
+}
+
+func TestPreflightOutput(t *testing.T) {
+	plan := samplePlan()
+	plan.Preflight = &holgut.PreflightReport{Role: "reader", WriteIssues: []string{"missing INSERT"}}
+	for _, format := range []string{"text", "json"} {
+		m := &fakeMigrator{plan: plan, planErr: holgut.ErrPreflight}
+		code, out, diag := runPreview(t, m, "preflight", "--format", format)
+		if code != exitError || diag != "" || !strings.Contains(out, "reader") ||
+			!strings.Contains(out, "missing INSERT") || !strings.Contains(out, "HG004_TRUNCATE") {
+			t.Fatalf("blocked preflight: %d %q %q", code, out, diag)
+		}
+		if format == "json" && !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON: %s", out)
+		}
+	}
+	plan.Preflight.WriteIssues = []string{}
+	code, out, diag := runPreview(t, &fakeMigrator{plan: plan}, "preflight", "--format=json")
+	if code != exitSuccess || diag != "" || !strings.Contains(out, `"write_issues":[]`) {
+		t.Fatalf("preflight: %d %q %q", code, out, diag)
+	}
+	code, out, diag = runPreview(t, &fakeMigrator{plan: plan}, "preflight", "--strict")
+	if code != exitError || diag != "" || !strings.Contains(out, "HG004_TRUNCATE") {
+		t.Fatalf("strict preflight: %d %q %q", code, out, diag)
+	}
+	code, out, diag = runPreview(t, &fakeMigrator{planErr: holgut.ErrPreflight}, "preflight")
+	if code != exitError || out != "" || !strings.Contains(diag, "preflight failed:") {
+		t.Fatalf("unreadable target: %d %q %q", code, out, diag)
 	}
 }
 

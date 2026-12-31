@@ -6,14 +6,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/jackc/pgx/v5"
 )
 
-// ReadHistory uses the same schema in which EnsureVersionTable would create
-// the table. An unqualified SELECT could fall through to a later search_path entry.
-func (s *Store) ReadHistory(ctx context.Context) (history engine.History, err error) {
+func historyTable(schema string) string {
+	return pgx.Identifier{schema, "holgut_schema_migrations"}.Sanitize()
+}
+
+func (s *Store) ReadHistory(ctx context.Context) (engine.History, error) {
+	return s.readSnapshot(ctx, func(tx *sql.Tx, h *engine.History) error {
+		var err error
+		h.Applied, err = queryVersionRecords(ctx, tx, fmt.Sprintf(appliedVersionsSQL, historyTable(h.Schema)))
+		return err
+	})
+}
+
+// Read the target and its records on one connection, even when using a pool.
+func (s *Store) readSnapshot(ctx context.Context, read func(*sql.Tx, *engine.History) error) (history engine.History, err error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return history, fmt.Errorf("begin read-only snapshot: %w", withContextError(ctx, err))
@@ -27,10 +39,33 @@ func (s *Store) ReadHistory(ctx context.Context) (history engine.History, err er
 		}
 	}()
 
-	const targetSQL = `
+	history, err = s.expected.inspect(ctx, tx)
+	if err != nil || !history.HasHistory {
+		return history, err
+	}
+	if err := read(tx, &history); err != nil {
+		return history, fmt.Errorf("read history in schema %q: %w", history.Schema, err)
+	}
+	return history, nil
+}
+
+// Check the session default, not transaction_read_only: the inspection itself
+// always runs read-only. A standby is read-only even with a writable default.
+const targetSQL = `
 SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
        pg_catalog.array_to_json(pg_catalog.current_schemas(true))::text,
+       current_user, pg_catalog.current_setting('default_transaction_read_only')::boolean
+                     OR pg_catalog.pg_is_in_recovery(),
+       COALESCE(pg_catalog.has_schema_privilege(n.oid, 'CREATE'), false),
        COALESCE(h.relkind::text, ''), COALESCE(pg_catalog.row_security_active(h.oid), false),
+       COALESCE(h.relpersistence = 'p', false),
+       attrs.can_insert, attrs.can_update, attrs.invalid_column,
+       EXISTS (
+           SELECT 1 FROM pg_catalog.pg_index i
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+           WHERE i.indrelid = h.oid AND i.indisunique AND i.indisvalid AND i.indimmediate
+             AND i.indpred IS NULL AND i.indnkeyatts = 1 AND a.attname = 'version'
+       ),
        h.oid IS NULL AND EXISTS (
            SELECT 1 FROM pg_catalog.pg_class AS c
            WHERE c.relnamespace = n.oid AND c.relkind IN ('r','p','v','m','f','S')
@@ -38,36 +73,90 @@ SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
 FROM (SELECT pg_catalog.current_schema() AS name) AS target
 LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = target.name
 LEFT JOIN pg_catalog.pg_class AS h
-    ON h.relnamespace = n.oid AND h.relname = 'holgut_schema_migrations'`
-	var path, kind string
-	var filtered bool
-	err = tx.QueryRowContext(ctx, targetSQL).Scan(
-		&history.Database, &history.Schema, &path, &kind, &filtered, &history.UntrackedSchema,
+    ON h.relnamespace = n.oid AND h.relname = 'holgut_schema_migrations'
+LEFT JOIN LATERAL (
+    SELECT COALESCE(pg_catalog.bool_and(pg_catalog.has_column_privilege(h.oid, a.attnum, 'INSERT'))
+               FILTER (WHERE expected.col IS NOT NULL), false) AS can_insert,
+           COALESCE(pg_catalog.bool_and(pg_catalog.has_column_privilege(h.oid, a.attnum, 'UPDATE'))
+               FILTER (WHERE expected.col <> 'version'), false) AS can_update,
+           COALESCE(pg_catalog.min(COALESCE(expected.col, a.attname::text)) FILTER (WHERE
+               CASE WHEN expected.col IS NULL THEN
+                   a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''
+               ELSE a.attnum IS NULL OR pg_catalog.format_type(a.atttypid, a.atttypmod) <> expected.typ
+                   OR a.attnotnull <> expected.required OR a.attgenerated <> '' OR a.attidentity <> ''
+               END), '') AS invalid_column
+    FROM (VALUES ('version','character varying(14)',true), ('name','text',true),
+                 ('checksum','character(64)',true), ('status','text',true),
+                 ('applied_at','timestamp with time zone',false), ('updated_at','timestamp with time zone',true),
+                 ('duration_ms','bigint',true), ('error_message','text',true)) AS expected(col, typ, required)
+    FULL JOIN (
+        SELECT * FROM pg_catalog.pg_attribute
+        WHERE attrelid = h.oid AND attnum > 0 AND NOT attisdropped
+    ) a ON a.attname::text = expected.col
+) attrs ON true`
+
+type targetReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// Target asserts the resolved names without changing the session search path.
+type Target struct {
+	Database, Schema string
+}
+
+func (expected Target) inspect(ctx context.Context, db targetReader) (history engine.History, err error) {
+	var path, kind, invalidColumn string
+	var filtered, readOnly, canCreate, permanent, canInsert, canUpdate, versionKey bool
+	err = db.QueryRowContext(ctx, targetSQL).Scan(
+		&history.Database, &history.Schema, &path, &history.Role, &readOnly, &canCreate,
+		&kind, &filtered, &permanent, &canInsert, &canUpdate, &invalidColumn, &versionKey, &history.UntrackedSchema,
 	)
 	if err != nil {
-		return history, fmt.Errorf("inspect migration target: %w", err)
+		return history, fmt.Errorf("inspect migration target: %w", withContextError(ctx, err))
 	}
 	if history.Schema == "" {
-		return history, errors.New("no usable target schema in search_path")
+		return history, fmt.Errorf("%w: no usable target schema in search_path for role %q", engine.ErrPreflight, history.Role)
+	}
+	if expected.Database != "" && history.Database != expected.Database {
+		return history, fmt.Errorf("%w: expected database %q, got %q", engine.ErrPreflight, expected.Database, history.Database)
+	}
+	if expected.Schema != "" && history.Schema != expected.Schema {
+		return history, fmt.Errorf("%w: expected schema %q, got %q", engine.ErrPreflight, expected.Schema, history.Schema)
+	}
+	if strings.HasPrefix(history.Schema, "pg_") || history.Schema == "information_schema" {
+		return history, fmt.Errorf("%w: cannot use system or temporary schema %q", engine.ErrPreflight, history.Schema)
 	}
 	if err := json.Unmarshal([]byte(path), &history.SearchPath); err != nil {
 		return history, fmt.Errorf("decode effective search_path: %w", err)
 	}
+	if readOnly {
+		history.WriteIssues = append(history.WriteIssues, "read-only PostgreSQL session")
+	}
 	if kind == "" {
+		if !canCreate {
+			history.WriteIssues = append(history.WriteIssues, "missing CREATE on schema for new history")
+		}
 		return history, nil
 	}
-	if kind != "r" && kind != "p" {
-		return history, errors.New("holgut_schema_migrations is not a table")
+	if (kind != "r" && kind != "p") || !permanent {
+		return history, fmt.Errorf("%w: %s is not a permanent table", engine.ErrPreflight, historyTable(history.Schema))
 	}
 	if filtered {
-		return history, errors.New("row-level security may hide migration history")
+		return history, fmt.Errorf("%w: row-level security may hide migration history", engine.ErrPreflight)
 	}
 
 	history.HasHistory = true
-	table := pgx.Identifier{history.Schema, "holgut_schema_migrations"}.Sanitize()
-	history.Applied, err = queryVersionRecords(ctx, tx, fmt.Sprintf(appliedVersionsSQL, table))
-	if err != nil {
-		return history, fmt.Errorf("read applied versions: %w", err)
+	if invalidColumn != "" {
+		history.WriteIssues = append(history.WriteIssues, fmt.Sprintf("missing or incompatible history column: %q", invalidColumn))
+	}
+	if !versionKey {
+		history.WriteIssues = append(history.WriteIssues, "history requires an immediate unique key on version")
+	}
+	if !canInsert {
+		history.WriteIssues = append(history.WriteIssues, "missing INSERT on migration history")
+	}
+	if !canUpdate {
+		history.WriteIssues = append(history.WriteIssues, "missing UPDATE on migration history")
 	}
 	return history, nil
 }

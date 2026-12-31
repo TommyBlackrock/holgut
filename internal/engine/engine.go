@@ -46,7 +46,7 @@ func (e *Engine) Redo(ctx context.Context) (Report, error) {
 
 func (e *Engine) runLocked(
 	ctx context.Context,
-	run func(context.Context, Store, []domain.Migration, []domain.VersionRecord) (Report, error),
+	run func(context.Context, Writer, []domain.Migration, []domain.VersionRecord) (Report, error),
 ) (report Report, err error) {
 	migrations, err := e.source.All(ctx)
 	if err != nil {
@@ -66,19 +66,20 @@ func (e *Engine) runLocked(
 		}
 	}()
 
-	if err := store.EnsureVersionTable(ctx); err != nil {
-		return report, fmt.Errorf("ensure version table: %w", err)
+	writer, err := store.Prepare(ctx)
+	if err != nil {
+		return report, fmt.Errorf("prepare migration target: %w", err)
 	}
 
-	applied, err := store.AppliedVersions(ctx)
+	applied, err := writer.AppliedVersions(ctx)
 	if err != nil {
 		return report, fmt.Errorf("list applied migrations: %w", err)
 	}
 
-	return run(ctx, store, migrations, applied)
+	return run(ctx, writer, migrations, applied)
 }
 
-func up(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
+func up(ctx context.Context, store Writer, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
 	pending, err := checkedPlanUp(migrations, applied)
 	report := Report{Planned: pending}
 	if err != nil {
@@ -116,7 +117,7 @@ func up(ctx context.Context, store Store, migrations []domain.Migration, applied
 	return report, nil
 }
 
-func down(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
+func down(ctx context.Context, store Writer, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
 	var report Report
 	migration, err := planDown(migrations, applied)
 	if err != nil {
@@ -158,7 +159,7 @@ func down(ctx context.Context, store Store, migrations []domain.Migration, appli
 	return report, nil
 }
 
-func redo(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
+func redo(ctx context.Context, store Writer, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
 	var report Report
 	migration, err := planDown(migrations, applied)
 	if err != nil {
@@ -232,10 +233,6 @@ func (e *Engine) Status(ctx context.Context) ([]domain.StatusRow, error) {
 		return nil, fmt.Errorf("load migrations: %w", err)
 	}
 
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
-		return nil, fmt.Errorf("ensure version table: %w", err)
-	}
-
 	records, err := e.store.AllVersions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list migration versions: %w", err)
@@ -246,10 +243,6 @@ func (e *Engine) Status(ctx context.Context) ([]domain.StatusRow, error) {
 }
 
 func (e *Engine) DBVersion(ctx context.Context) (string, error) {
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
-		return "", fmt.Errorf("ensure version table: %w", err)
-	}
-
 	version, err := e.store.DBVersion(ctx)
 	if err != nil {
 		return "", fmt.Errorf("get db version: %w", err)

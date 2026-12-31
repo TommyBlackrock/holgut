@@ -26,6 +26,7 @@ const (
 
 type migrator interface {
 	Plan(context.Context) (holgut.Plan, error)
+	Preflight(context.Context) (holgut.Plan, error)
 	Up(context.Context) (holgut.Report, error)
 	Down(context.Context) (holgut.Report, error)
 	Redo(context.Context) (holgut.Report, error)
@@ -88,7 +89,7 @@ func (a app) run(ctx context.Context, args []string) int {
 		return a.runCreate(commandArgs)
 	case "validate":
 		return a.runValidate(ctx, commandArgs)
-	case "plan", "up", "down", "redo", "status", "dbversion":
+	case "plan", "preflight", "up", "down", "redo", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
 		writef(a.stderr, "unknown command %q\n", command)
@@ -157,7 +158,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 			if command == "up" {
 				flags.BoolVar(&dryRun, "dry-run", false, "preview migrations without applying them")
 			}
-			if command == "plan" || command == "up" {
+			if command == "plan" || command == "preflight" || command == "up" {
 				flags.StringVar(&format, "format", "text", "plan output: text or json")
 				flags.BoolVar(&strict, "strict", false, "fail on plan warnings")
 			}
@@ -173,13 +174,13 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitUsage
 	}
 
-	preview := command == "plan" || dryRun
+	preview := command == "plan" || command == "preflight" || dryRun
 	if command == "up" && !preview && hasPreviewFlag(args) {
 		writeln(a.stderr, "usage error: preview flags require up --dry-run")
 		return exitUsage
 	}
 	if preview && (format != "text" && format != "json" || cfg.MigrationsDir == "") {
-		writeln(a.stderr, "usage error: plan requires a non-empty directory and --format text or json")
+		writef(a.stderr, "usage error: %s requires a non-empty directory and --format text or json\n", command)
 		return exitUsage
 	}
 	if len(rest) != 0 {
@@ -196,6 +197,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
+		ExpectedDatabase:    cfg.ExpectedDatabase,
+		ExpectedSchema:      cfg.ExpectedSchema,
 		MigrationsDir:       cfg.MigrationsDir,
 		AllowNonUTF8:        !cfg.ValidateUTF8,
 		AdvisoryLockTimeout: cfg.AdvisoryLockTimeout,
@@ -208,7 +211,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 
 	var code int
 	if preview {
-		code = a.runPlan(ctx, m, format, strict, cfg.SafetyExceptions)
+		code = a.runPlan(ctx, m, command, format, strict, cfg.SafetyExceptions)
 	} else {
 		code = a.executeDatabaseCommand(ctx, command, m)
 	}
@@ -332,6 +335,7 @@ func (a app) printUsage() {
   holgut create [flags] <name>
   holgut validate [flags] [--format text|json] [--strict]
   holgut plan [flags] [--format text|json] [--strict]
+  holgut preflight [flags] [--format text|json] [--strict]
   holgut up [flags] [--dry-run [--format text|json] [--strict]]
   holgut down [flags]
   holgut redo [flags]
@@ -341,6 +345,8 @@ func (a app) printUsage() {
 Flags:
   --config <path>                 YAML config path
   --dsn <dsn>                     PostgreSQL DSN, required for DB commands
+  --expect-database <name>        require this exact database name
+  --expect-schema <name>          require this exact current schema
   --dir <path>                    migrations directory, default ./migrations
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
@@ -348,7 +354,7 @@ Flags:
 
 Validation and planning:
   --dry-run                       preview up without applying migrations
-  --format <text|json>            validation or plan output, default text
+  --format <text|json>            validation, plan or preflight output, default text
   --strict                        fail on warnings as well as errors`)
 }
 

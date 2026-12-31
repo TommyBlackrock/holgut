@@ -68,7 +68,7 @@ func TestPostgresLockTimeoutIncludesPoolWait(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, _, err := postgres.NewLocker(db, key, time.Second).Acquire(canceled); !errors.Is(err, context.Canceled) {
+	if _, _, err := postgres.NewLocker(db, key, time.Second, postgres.Target{}).Acquire(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected caller cancellation, got %v", err)
 	}
 }
@@ -133,7 +133,7 @@ func TestPostgresCancellationReleasesMigrationLock(t *testing.T) {
 func TestPostgresDiscardSessionAfterUnconfirmedUnlock(t *testing.T) {
 	ctx, db, _ := isolatedPostgres(t)
 	observer, key := lockTestSession(ctx, t, db)
-	_, release, err := postgres.NewLocker(db, key, time.Second).Acquire(ctx)
+	_, release, err := postgres.NewLocker(db, key, time.Second, postgres.Target{}).Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

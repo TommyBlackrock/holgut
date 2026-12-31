@@ -14,10 +14,14 @@ type Source interface {
 type Store interface {
 	// ReadHistory must not bootstrap the history table or acquire migration locks.
 	ReadHistory(ctx context.Context) (History, error)
-	EnsureVersionTable(ctx context.Context) error
-	AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	DBVersion(ctx context.Context) (string, error)
+	// Prepare checks the locked session and binds writes to its target schema.
+	Prepare(ctx context.Context) (Writer, error)
+}
+
+type Writer interface {
+	AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	MarkFailed(
 		ctx context.Context,

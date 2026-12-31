@@ -119,8 +119,9 @@ func TestPostgresFailedRedoUpCanBeRetried(t *testing.T) {
 
 func TestPostgresMarkFailedRespectsCommittedVersion(t *testing.T) {
 	ctx, db, _ := isolatedPostgres(t)
-	store := postgres.NewStore(db)
-	if err := store.EnsureVersionTable(ctx); err != nil {
+	store := postgres.NewStore(db, postgres.Target{})
+	writer, err := store.Prepare(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
 	attempt := domain.Migration{
@@ -131,7 +132,7 @@ func TestPostgresMarkFailedRespectsCommittedVersion(t *testing.T) {
 
 	// Both inserting and updating a failed attempt must remain possible.
 	for _, message := range []string{"first failure", "second failure"} {
-		if err := store.MarkFailed(ctx, attempt, errors.New(message), time.Second); err != nil {
+		if err := writer.MarkFailed(ctx, attempt, errors.New(message), time.Second); err != nil {
 			t.Fatal(err)
 		}
 		rows, err := store.AllVersions(ctx)
@@ -152,7 +153,7 @@ func TestPostgresMarkFailedRespectsCommittedVersion(t *testing.T) {
 	}
 	assertMigrationState(ctx, t, m, goSmokeVersion, holgut.StatusApplied, goSmokeVersion)
 	before := historyRow(ctx, t, db, goSmokeVersion)
-	if err := store.MarkFailed(ctx, attempt, errors.New("late failure"), time.Second); err != nil {
+	if err := writer.MarkFailed(ctx, attempt, errors.New("late failure"), time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if after := historyRow(ctx, t, db, goSmokeVersion); after != before {

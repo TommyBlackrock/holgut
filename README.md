@@ -17,7 +17,7 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `create`, `validate`, `plan`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
+- `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Migration checksums.
 - UTF-8 validation for SQL migration files, enabled by default.
@@ -253,6 +253,58 @@ Check the error before using the result. A plan is a snapshot, not a rehearsal:
 it cannot prove SQL validity, write permissions or execution time. A later
 `up` rebuilds the plan against the current history under the advisory lock.
 
+## PostgreSQL Preflight
+
+Use `plan` to review pending work with a read-only account. Run `preflight` with
+the deployment role to check whether it can also maintain migration history.
+Both commands use a read-only snapshot. Neither executes migrations, takes
+the migration advisory lock, or creates the history table.
+
+```bash
+holgut preflight --config ./holgut.yaml --format json --strict
+holgut up --config ./holgut.yaml
+```
+
+To guard against connecting to the wrong target, set these optional fields
+in the same configuration file for both commands:
+
+```yaml
+expected_database: app
+expected_schema: public
+```
+
+The equivalent flags are `--expect-database app --expect-schema public`.
+These assertions compare exact names on every database command. They do not
+change the database or set `search_path`. An explicitly empty name or an
+environment variable that expands to an empty name is a configuration error.
+Without assertions, Holgut uses the current database and first usable schema.
+
+| Target | Required access for Holgut |
+| --- | --- |
+| Schema without history | `USAGE` and `CREATE` on the schema |
+| Existing history | Schema `USAGE` and `SELECT`, `INSERT`, `UPDATE` on `holgut_schema_migrations` |
+| Read-only commands | Schema `USAGE` and permission to read existing history |
+
+Preflight checks the session's default read-only mode, recovery state, history
+column types and nullability, and a usable unique key on `version`. An unusable
+schema, active row-level security on history, or unreadable history stops the
+check. Existing objects without history produce a warning, not an automatic
+baseline. Use `--strict` to fail on warnings.
+
+When history can be read, the report includes the plan, effective role and
+any write issues (`preflight.role` and `preflight.write_issues` in JSON).
+Write issues return exit code 1 even without `--strict`. If no reliable plan
+can be built, the command writes a diagnostic to stderr instead.
+In Go, use `migrator.Preflight(ctx)` and check the returned error. Target
+checks expose `holgut.ErrPreflight` via `errors.Is`; database errors retain
+their underlying cause. Use `holgut.Options.ExpectedDatabase` and
+`holgut.Options.ExpectedSchema` for the same assertions.
+
+`up`, `down`, and `redo` recheck the target on the lock-owning session and
+qualify history writes with the resolved schema. Preflight does not guarantee
+permissions on application objects or predict the effects of custom triggers,
+constraints, or migration SQL. Do not persist session changes across migrations.
+
 ## SQL Safety Rules
 
 `validate` checks both directions. Each SQL finding includes the file, line,
@@ -405,6 +457,7 @@ Environment variables in string fields are expanded with `$VAR` syntax.
 holgut create [flags] <name>
 holgut validate [flags] [--format text|json] [--strict]
 holgut plan [flags] [--format text|json] [--strict]
+holgut preflight [flags] [--format text|json] [--strict]
 holgut up [flags] [--dry-run [--format text|json] [--strict]]
 holgut down [flags]
 holgut redo [flags]
@@ -417,6 +470,8 @@ Common flags:
 ```text
 --config <path>                 YAML config path
 --dsn <dsn>                     PostgreSQL DSN, required for DB commands
+--expect-database <name>        require this exact database name
+--expect-schema <name>          require this exact current schema
 --dir <path>                    migrations directory, default ./migrations
 --type <sql|go>                 migration type, default sql
 --validate-utf8=<true|false>    validate SQL migration files as UTF-8
@@ -427,12 +482,15 @@ Exit codes:
 
 ```text
 0   success
-1   execution, validation or planning error, or a warning in strict mode
+1   execution, validation, planning or preflight error, or a warning in strict mode
 2   usage or configuration error
 ```
 
 `dbversion` intentionally prints only the version string, followed by a newline. This makes it
 suitable for shell scripts.
+
+`status` and `dbversion` do not create history. When it is absent, local
+migrations are pending and the current version is empty.
 
 ## Advisory Lock Timeout
 
