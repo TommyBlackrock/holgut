@@ -48,8 +48,11 @@ func (s *Store) prepare(ctx context.Context, resume bool) (engine.Writer, error)
 	if err != nil {
 		return nil, err
 	}
-	if resume && (!target.HasHistory || !target.HasEventMode) {
+	if resume && (!target.HasHistory || !target.HasEvents || !target.HasEventMode && !target.HasBatches) {
 		return nil, audit.ErrRecoveryRequired
+	}
+	if target.BatchUnavailable || target.HasBatches && (!target.HasHistory || !target.HasEvents) {
+		return nil, audit.ErrBatchUnavailable
 	}
 	if err := target.CheckWrite(); err != nil {
 		return nil, err
@@ -117,6 +120,23 @@ ORDER BY version;
 	_, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
 		var readErr error
 		records, readErr = queryVersionRecords(ctx, tx, fmt.Sprintf(query, historyTable(target.Schema)))
+		if readErr != nil {
+			return readErr
+		}
+		progress, readErr := loadBatches(ctx, tx, *target)
+		if readErr != nil {
+			return readErr
+		}
+		for i := range records {
+			if p, ok := progress[records[i].Version]; ok {
+				records[i].Batch = &p.BatchProgress
+				delete(progress, p.Version)
+			}
+		}
+		for _, p := range progress {
+			records = append(records, domain.VersionRecord{Batch: &p.BatchProgress, Name: p.Name, Version: p.Version,
+				Checksum: p.Checksum, Status: domain.StatusPending, UpdatedAt: p.UpdatedAt})
+		}
 		if verbose && readErr == nil {
 			events, readErr = latestEvents(ctx, tx, target)
 		}

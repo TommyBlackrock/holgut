@@ -247,6 +247,7 @@ func newTestApp(stdout *bytes.Buffer, stderr *bytes.Buffer) app {
 }
 
 type fakeMigrator struct {
+	resumed, cancelled             string
 	verboseCalls                   int
 	plan                           holgut.Plan
 	planErr                        error
@@ -286,6 +287,16 @@ func (m *fakeMigrator) Down(context.Context) (holgut.Report, error) {
 
 func (m *fakeMigrator) Redo(context.Context) (holgut.Report, error) {
 	return m.redoReport, m.redoErr
+}
+
+func (m *fakeMigrator) Resume(_ context.Context, v string) (holgut.Report, error) {
+	m.resumed = v
+	return m.upReport, m.upErr
+}
+
+func (m *fakeMigrator) CancelBatch(_ context.Context, v string) (holgut.Report, error) {
+	m.cancelled = v
+	return holgut.Report{}, m.upErr
 }
 
 func (m *fakeMigrator) Status(context.Context) ([]holgut.StatusRow, error) {

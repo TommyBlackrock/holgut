@@ -24,6 +24,10 @@ func eventsTable(schema string) string {
 func (s *Store) ReadHistory(ctx context.Context) (engine.History, error) {
 	return s.readSnapshot(ctx, func(tx *sql.Tx, h *engine.History) error {
 		var err error
+		h.Checkpoints, err = loadBatches(ctx, tx, *h)
+		if err != nil {
+			return err
+		}
 		h.Applied, err = queryVersionRecords(ctx, tx, fmt.Sprintf(appliedVersionsSQL, historyTable(h.Schema)))
 		if err == nil && h.HasEventMode && h.ValidEvents && h.CanReadEvents {
 			var unfinished *audit.Event
@@ -52,6 +56,9 @@ func (s *Store) readSnapshot(ctx context.Context, read func(*sql.Tx, *engine.His
 	}()
 
 	history, err = s.expected.inspect(ctx, tx)
+	if err == nil && history.HasBatches && !history.HasHistory {
+		return history, audit.ErrBatchUnavailable
+	}
 	if err != nil || !history.HasHistory {
 		return history, err
 	}
@@ -69,6 +76,7 @@ SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
        current_user, pg_catalog.current_setting('default_transaction_read_only')::boolean
                      OR pg_catalog.pg_is_in_recovery(),
        COALESCE(pg_catalog.has_schema_privilege(n.oid, 'CREATE'), false),
+       batches.present,batches.readable,batches.writable,
        COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()), 'local'),
        events.oid IS NOT NULL,
        EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = events.oid
@@ -93,6 +101,16 @@ SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
        )
 FROM (SELECT pg_catalog.current_schema() AS name) AS target
 LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = target.name
+LEFT JOIN LATERAL (
+    SELECT count(*) > 0 AS present,
+           count(*) = 2 AND bool_and(c.relkind='r' AND c.relpersistence='p'
+              AND NOT pg_catalog.row_security_active(c.oid)
+              AND pg_catalog.has_table_privilege(c.oid,'SELECT')) AS readable,
+           count(*) = 2 AND bool_and(pg_catalog.has_table_privilege(c.oid,'INSERT')
+              AND (c.relname='holgut_batch_events' OR pg_catalog.has_table_privilege(c.oid,'UPDATE'))) AS writable
+    FROM pg_catalog.pg_class c WHERE c.relnamespace=n.oid
+      AND c.relname IN ('holgut_batch_progress','holgut_batch_events')
+) batches ON true
 LEFT JOIN pg_catalog.pg_class AS events
     ON events.relnamespace = n.oid AND events.relname = 'holgut_migration_events'
 LEFT JOIN pg_catalog.pg_class AS h
@@ -131,8 +149,10 @@ func (expected Target) inspect(ctx context.Context, db targetReader) (history en
 	var path, kind, invalidColumn string
 	var filtered, readOnly, canCreate, permanent, canInsert, canUpdate, versionKey bool
 	var insertEvents bool
+	var batchRead, batchWrite bool
 	err = db.QueryRowContext(ctx, targetSQL).Scan(
 		&history.Database, &history.Schema, &path, &history.Role, &readOnly, &canCreate,
+		&history.HasBatches, &batchRead, &batchWrite,
 		&history.Host, &history.HasEvents, &history.HasEventMode, &history.CanUpgradeEvents,
 		&history.ValidEvents, &history.CanReadEvents, &insertEvents,
 		&kind, &filtered, &permanent, &canInsert, &canUpdate, &invalidColumn, &versionKey, &history.UntrackedSchema,
@@ -157,6 +177,11 @@ func (expected Target) inspect(ctx context.Context, db targetReader) (history en
 	}
 	if readOnly {
 		history.WriteIssues = append(history.WriteIssues, "read-only PostgreSQL session")
+	}
+	history.CanCreate = canCreate
+	history.BatchUnavailable = history.HasBatches && !batchRead
+	if history.HasBatches && !batchWrite {
+		history.WriteIssues = append(history.WriteIssues, "missing INSERT or UPDATE on batch metadata")
 	}
 	switch {
 	case !history.HasEvents && !canCreate:

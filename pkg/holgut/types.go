@@ -6,9 +6,21 @@ import (
 	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
+	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 type MigrationType string
+
+type BatchOptions = domain.BatchOptions
+type BatchProgress = domain.BatchProgress
+
+const (
+	BatchRunning   = domain.BatchRunning
+	BatchPaused    = domain.BatchPaused
+	BatchFailed    = domain.BatchFailed
+	BatchCompleted = domain.BatchCompleted
+	BatchCancelled = domain.BatchCancelled
+)
 
 const (
 	MigrationTypeSQL MigrationType = "sql"
@@ -38,6 +50,7 @@ const (
 )
 
 type MigrationSummary struct {
+	Batched       bool
 	NoTransaction bool
 	Version       string
 	Name          string
@@ -56,6 +69,7 @@ type Report struct {
 type AuditEvent = audit.Event
 
 type StatusRow struct {
+	Batch        *BatchProgress
 	Checksum     string
 	LatestEvent  *AuditEvent
 	Version      string

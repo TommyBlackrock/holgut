@@ -12,6 +12,9 @@ import (
 )
 
 type attemptRun struct {
+	batch       domain.BatchOptions
+	checkpoints map[string]domain.Checkpoint
+	resumed     *domain.Checkpoint
 	resume      *audit.Event
 	writer      Writer
 	logger      *slog.Logger
@@ -20,6 +23,23 @@ type attemptRun struct {
 }
 
 func (r attemptRun) step(ctx context.Context, m domain.Migration, direction domain.Direction, before, after string) error {
+	if direction == domain.DirectionUp && len(m.RequiresBatch) > 0 {
+		latest, err := r.writer.BatchCheckpoints(ctx)
+		if err != nil {
+			return err
+		}
+		for _, v := range m.RequiresBatch {
+			p, ok := latest[v]
+			if !ok || p.State != domain.BatchCompleted || p.Direction != domain.DirectionUp {
+				return fmt.Errorf("dependency %s: %w", v, audit.ErrBatchUnavailable)
+			}
+		}
+	}
+	if m.Batch != nil {
+		if err := r.writer.EnsureBatchTables(ctx); err != nil {
+			return err
+		}
+	}
 	began := time.Now()
 	start := audit.Event{
 		Metadata: r.metadata, RunID: r.id, Command: r.command,
@@ -50,6 +70,13 @@ func (r attemptRun) step(ctx context.Context, m domain.Migration, direction doma
 			return fmt.Errorf("record start of %s %s: %w", direction, m.Version, err)
 		}
 		start.Log(ctx, r.logger)
+		if m.Batch != nil {
+			err = r.runBatch(ctx, m, direction, start, after, began)
+			if err == nil {
+				return nil
+			}
+			return r.fail(ctx, m, direction, start, time.Since(began), err)
+		}
 		if start.NoTransaction {
 			err = r.writer.ExecIndex(ctx, m, direction)
 		}
@@ -75,25 +102,26 @@ func (r attemptRun) complete(ctx context.Context, m domain.Migration, direction 
 				return err
 			}
 		}
-		duration := time.Since(began)
-		mark := tx.MarkApplied
-		if direction == domain.DirectionDown {
-			mark = tx.MarkRolledBack
-		}
-		if err := mark(ctx, m, duration); err != nil {
-			return err
-		}
-		// The state transition and its successful audit record commit together.
-		finish := start
-		finish.Result, finish.After, finish.DurationMS = audit.Succeeded, after, duration.Milliseconds()
 		var writeErr error
-		success, writeErr = tx.AppendEvent(ctx, finish)
+		success, writeErr = finishStep(ctx, tx, m, start, after, time.Since(began))
 		return writeErr
 	})
 	if err == nil {
 		success.Log(ctx, r.logger)
 	}
 	return err
+}
+
+func finishStep(ctx context.Context, tx TxStore, m domain.Migration, start audit.Event, after string, duration time.Duration) (audit.Event, error) {
+	mark := tx.MarkApplied
+	if start.Direction == string(domain.DirectionDown) {
+		mark = tx.MarkRolledBack
+	}
+	if err := mark(ctx, m, duration); err != nil {
+		return audit.Event{}, err
+	}
+	start.Result, start.After, start.DurationMS = audit.Succeeded, after, duration.Milliseconds()
+	return tx.AppendEvent(ctx, start)
 }
 
 func (r attemptRun) fail(ctx context.Context, m domain.Migration, direction domain.Direction, start audit.Event, duration time.Duration, err error) error {
@@ -122,6 +150,9 @@ func (r attemptRun) fail(ctx context.Context, m domain.Migration, direction doma
 		finish = recorded
 	}
 	finish.Log(cleanup, r.logger)
+	if m.Batch != nil && errors.Is(err, audit.ErrBatchPaused) {
+		return cause
+	}
 	if markErr := r.writer.MarkFailed(cleanup, m, finish.ErrorCode, duration); markErr != nil {
 		cause = errors.Join(cause, fmt.Errorf("mark migration failed: %w", markErr))
 	}

@@ -22,6 +22,13 @@ const (
 )
 
 var (
+	ErrBatchPaused                = audit.ErrBatchPaused
+	ErrBatchFailed                = audit.ErrBatchFailed
+	ErrBatchCancelled             = audit.ErrBatchCancelled
+	ErrBatchRunning               = audit.ErrBatchRunning
+	ErrBatchUnavailable           = audit.ErrBatchUnavailable
+	ErrBatchTarget                = audit.ErrBatchTarget
+	ErrBatchConflict              = audit.ErrBatchConflict
 	ErrNilDB                      = errors.New("nil database")
 	ErrNilMigrator                = errors.New("nil migrator")
 	ErrInvalidAdvisoryLockTimeout = errors.New("advisory lock timeout must not be negative")
@@ -46,6 +53,8 @@ var (
 )
 
 type Options struct {
+	// Batch controls only explicit Batch migrations. Zero values select defaults.
+	Batch BatchOptions
 	// ResumeRunID restricts Up or Down to reconciling one interrupted index step.
 	// No migration SQL is executed in this mode.
 	ResumeRunID string
@@ -99,6 +108,9 @@ func openWithSource(
 	opts Options,
 	migrationSource engine.Source,
 ) (*Migrator, error) {
+	if err := opts.Batch.Validate(); err != nil {
+		return nil, err
+	}
 	if opts.AdvisoryLockTimeout < 0 {
 		return nil, ErrInvalidAdvisoryLockTimeout
 	}
@@ -122,6 +134,9 @@ func openWithSource(
 }
 
 func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Migrator, error) {
+	if err := opts.Batch.Validate(); err != nil {
+		return nil, err
+	}
 	if db == nil {
 		return nil, ErrNilDB
 	}
@@ -142,7 +157,7 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout, expected)
 
 	return &Migrator{
-		engine: engine.New(migrationSource, store, locker).WithAudit(metadata, opts.Logger).WithResumeRun(opts.ResumeRunID),
+		engine: engine.New(migrationSource, store, locker).WithAudit(metadata, opts.Logger).WithResumeRun(opts.ResumeRunID).WithBatch(opts.Batch),
 	}, nil
 }
 
@@ -159,6 +174,24 @@ func internalGoMigrations(migrations []GoMigration) []domain.GoMigration {
 	}
 
 	return result
+}
+
+// Resume continues only the selected version in its persisted direction.
+func (m *Migrator) Resume(ctx context.Context, version string) (Report, error) {
+	if m == nil || m.engine == nil {
+		return Report{}, ErrNilMigrator
+	}
+	report, err := m.engine.Resume(ctx, version)
+	return publicReport(report), err
+}
+
+// CancelBatch suspends a stopped batch without discarding its committed data.
+func (m *Migrator) CancelBatch(ctx context.Context, version string) (Report, error) {
+	if m == nil || m.engine == nil {
+		return Report{}, ErrNilMigrator
+	}
+	report, err := m.engine.CancelBatch(ctx, version)
+	return publicReport(report), err
 }
 
 func (m *Migrator) Up(ctx context.Context) (Report, error) {

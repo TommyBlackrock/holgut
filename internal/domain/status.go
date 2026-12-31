@@ -18,6 +18,7 @@ const (
 )
 
 type VersionRecord struct {
+	Batch        *BatchProgress
 	Version      string
 	Name         string
 	Status       Status
@@ -29,6 +30,7 @@ type VersionRecord struct {
 }
 
 type StatusRow struct {
+	Batch        *BatchProgress
 	Checksum     string
 	LatestEvent  *audit.Event
 	Version      string

@@ -11,14 +11,18 @@ import (
 )
 
 const (
-	upDirective   = "-- +holgut Up"
-	downDirective = "-- +holgut Down"
-	noTxDirective = "-- +holgut NoTransaction"
+	upDirective       = "-- +holgut Up"
+	downDirective     = "-- +holgut Down"
+	noTxDirective     = "-- +holgut NoTransaction"
+	batchDirective    = "-- +holgut Batch"
+	requiresDirective = "-- +holgut RequiresBatch"
 )
 
 var ErrInvalidFormat = errors.New("invalid SQL migration format")
 
 type Sections struct {
+	Batch         *domain.Batch
+	RequiresBatch []string
 	Up            string
 	Down          string
 	NoTransaction bool
@@ -72,14 +76,16 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 	var direction domain.Direction
 	var statement statementTokens
 	var noTx bool
+	var batch *domain.Batch
+	var dependencies []string
 	var count int
 	flush := func() {
-		if noTx && len(statement.tokens) != 0 {
+		if (noTx || batch != nil) && len(statement.tokens) != 0 {
 			count++
 			if count == 2 {
 				at := statement.tokens[0]
 				problems = append(problems, Problem{at.Line, at.Column, "HG_MULTIPLE_STATEMENTS",
-					"NoTransaction requires exactly one statement per section"})
+					"Batch and NoTransaction require exactly one statement per section"})
 			}
 		}
 		if visit != nil && len(statement.tokens) != 0 {
@@ -97,6 +103,8 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 				continue
 			case noTxDirective:
 				switch {
+				case batch != nil:
+					add(n, "HG_BATCH_DIRECTIVE", "Batch and NoTransaction cannot be combined")
 				case up != 0:
 					add(n, "HG_DIRECTIVE_ORDER", noTxDirective+" must precede "+upDirective)
 				case noTx:
@@ -127,7 +135,37 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 				}
 				continue
 			default:
-				if strings.HasPrefix(strings.TrimSpace(line), noTxDirective) {
+				text := strings.TrimSpace(line)
+				if strings.HasPrefix(text, "--") {
+					fields := strings.Fields(strings.TrimPrefix(text, "--"))
+					if len(fields) >= 2 && strings.EqualFold(fields[0], "+holgut") &&
+						(strings.EqualFold(fields[1], "Batch") || strings.EqualFold(fields[1], "RequiresBatch")) &&
+						!strings.HasPrefix(text, batchDirective) && !strings.HasPrefix(text, requiresDirective) {
+						add(n, "HG_BATCH_DIRECTIVE", "expected -- +holgut Batch or -- +holgut RequiresBatch")
+						continue
+					}
+				}
+				if strings.HasPrefix(text, batchDirective) {
+					fields := strings.Fields(text)
+					if up != 0 || noTx || batch != nil || len(fields) != 5 || fields[2] != "Batch" ||
+						!batchName.MatchString(fields[3]) || !batchName.MatchString(fields[4]) ||
+						strings.HasPrefix(fields[3], "holgut_") {
+						add(n, "HG_BATCH_DIRECTIVE", "expected one -- +holgut Batch <table> <key> before Up, without NoTransaction")
+					} else {
+						batch = &domain.Batch{Table: fields[3], Key: fields[4]}
+					}
+					continue
+				}
+				if strings.HasPrefix(text, requiresDirective) {
+					fields := strings.Fields(text)
+					if up != 0 || len(fields) != 4 || fields[2] != "RequiresBatch" || !batchVersion.MatchString(fields[3]) {
+						add(n, "HG_BATCH_DEPENDENCY", "expected -- +holgut RequiresBatch <14-digit-version> before Up")
+					} else {
+						dependencies = append(dependencies, fields[3])
+					}
+					continue
+				}
+				if strings.HasPrefix(text, noTxDirective) {
 					add(n, "HG_NO_TRANSACTION_DIRECTIVE", noTxDirective+" takes no arguments")
 					continue
 				}
@@ -179,9 +217,24 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 		return Sections{}, problems
 	}
 
-	return Sections{
+	sections := Sections{
+		Batch: batch, RequiresBatch: dependencies,
 		NoTransaction: noTx,
 		Up:            strings.TrimSpace(strings.Join(lines[up:down-1], "\n")),
 		Down:          strings.TrimSpace(strings.Join(lines[down:], "\n")),
-	}, nil
+	}
+	if batch != nil {
+		for _, part := range []struct {
+			line int
+			sql  string
+		}{{up + 1, sections.Up}, {down + 1, sections.Down}} {
+			if !validBatchUpdate(part.sql, batch) {
+				add(part.line, "HG_BATCH_SQL", "expected UPDATE <table> SET <column> = <expression> WHERE <key> = ANY($1::bigint[])")
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return Sections{}, problems
+	}
+	return sections, nil
 }

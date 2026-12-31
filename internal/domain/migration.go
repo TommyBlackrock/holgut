@@ -22,12 +22,14 @@ type GoMigration struct {
 }
 
 type Migration struct {
-	Version  string
-	Name     string
-	Type     MigrationType
-	Checksum string
-	UpSQL    string
-	DownSQL  string
+	Batch         *Batch
+	RequiresBatch []string
+	Version       string
+	Name          string
+	Type          MigrationType
+	Checksum      string
+	UpSQL         string
+	DownSQL       string
 	// Non-nil only for a verified NoTransaction CREATE/DROP INDEX pair.
 	ConcurrentIndex *Index
 	// Safety checks apply only to planned directions, not to status or unrelated versions.

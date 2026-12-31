@@ -28,6 +28,8 @@ type PreflightReport struct {
 
 // PlanStep describes a pending migration without the SQL body or Go callback.
 type PlanStep struct {
+	Batched       bool          `json:"batched,omitempty"`
+	RequiresBatch []string      `json:"requires_batch,omitempty"`
 	NoTransaction bool          `json:"no_transaction,omitempty"`
 	Version       string        `json:"version"`
 	Name          string        `json:"name"`
@@ -90,6 +92,7 @@ func publicPlan(p engine.Plan) Plan {
 	}
 	for _, m := range p.Pending {
 		step := PlanStep{
+			Batched: m.Batch != nil, RequiresBatch: m.RequiresBatch,
 			NoTransaction: m.ConcurrentIndex != nil,
 			Version:       m.Version, Name: m.Name, Type: MigrationType(m.Type), Checksum: m.Checksum,
 			Findings: make([]PlanFinding, 0, len(m.UpFindings)),

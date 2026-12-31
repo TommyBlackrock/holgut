@@ -20,6 +20,13 @@ const (
 var ErrOutcomeUnknown = errors.New("migration outcome unknown; check history before retrying")
 
 var (
+	ErrBatchPaused      = errors.New("batch paused; inspect status and resume this version")
+	ErrBatchFailed      = errors.New("batch failed; repair the cause and resume this version")
+	ErrBatchCancelled   = errors.New("batch cancelled; committed portions remain")
+	ErrBatchRunning     = errors.New("batch incomplete; check the active runner and resume this version")
+	ErrBatchUnavailable = errors.New("cannot verify batch progress or dependency")
+	ErrBatchTarget      = errors.New("batch requires a visible regular table with the specified single integer primary key")
+	ErrBatchConflict    = errors.New("batch checkpoint no longer matches the requested version or direction")
 	ErrIndexInvalid     = errors.New("index is invalid or not ready; inspect pg_index before manual repair")
 	ErrIndexMismatch    = errors.New("unexpected index definition or target; inspect pg_get_indexdef and search_path")
 	ErrRecoveryRequired = errors.New("check status --verbose and the index; resume the interrupted direction only with --resume-run and its run ID")
@@ -109,6 +116,20 @@ func ErrorCode(err error) string {
 		return ""
 	case errors.Is(err, ErrOutcomeUnknown):
 		return "OUTCOME_UNKNOWN"
+	case errors.Is(err, ErrBatchPaused):
+		return "BATCH_PAUSED"
+	case errors.Is(err, ErrBatchFailed):
+		return "BATCH_FAILED"
+	case errors.Is(err, ErrBatchCancelled):
+		return "BATCH_CANCELLED"
+	case errors.Is(err, ErrBatchRunning):
+		return "BATCH_RUNNING"
+	case errors.Is(err, ErrBatchUnavailable):
+		return "BATCH_UNAVAILABLE"
+	case errors.Is(err, ErrBatchTarget):
+		return "BATCH_TARGET"
+	case errors.Is(err, ErrBatchConflict):
+		return "BATCH_CONFLICT"
 	case errors.Is(err, ErrIndexInvalid):
 		return "INDEX_INVALID"
 	case errors.Is(err, ErrIndexMismatch):
@@ -132,7 +153,8 @@ func ErrorCode(err error) string {
 func SafeStoredCode(value string) string {
 	switch value {
 	case "", "CANCELED", "DEADLINE_EXCEEDED", "OUTCOME_UNKNOWN", "MIGRATION_ERROR",
-		"INDEX_INVALID", "INDEX_MISMATCH", "RECOVERY_REQUIRED", "NOT_APPLIED":
+		"INDEX_INVALID", "INDEX_MISMATCH", "RECOVERY_REQUIRED", "NOT_APPLIED",
+		"BATCH_FAILED", "BATCH_RUNNING", "BATCH_PAUSED", "BATCH_CANCELLED", "BATCH_UNAVAILABLE", "BATCH_TARGET", "BATCH_CONFLICT":
 		return value
 	}
 	if state.MatchString(value) {

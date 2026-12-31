@@ -21,6 +21,7 @@ var (
 )
 
 type txStore struct {
+	target engine.History
 	tx     *sql.Tx
 	table  string
 	events string
@@ -43,7 +44,7 @@ func (s *writer) WithTx(ctx context.Context, fn func(context.Context, engine.TxS
 		}
 	}()
 
-	if err := fn(ctx, &txStore{tx: tx, table: s.table, events: s.events}); err != nil {
+	if err := fn(ctx, &txStore{tx: tx, table: s.table, events: s.events, target: s.target}); err != nil {
 		return err
 	}
 
