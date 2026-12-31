@@ -22,7 +22,7 @@ func (e *TargetError) Error() string {
 
 func (*TargetError) Unwrap() error { return ErrPreflight }
 
-// History describes one consistent read of the target and its applied versions.
+// History describes one consistent read of the target and all recorded versions.
 type History struct {
 	HasBatches       bool
 	CanCreate        bool
@@ -41,7 +41,7 @@ type History struct {
 	HasHistory       bool
 	UntrackedSchema  bool
 	WriteIssues      []string
-	Applied          []domain.VersionRecord
+	Records          []domain.VersionRecord
 }
 
 // CheckWrite is deliberately separate: read-only clients may still preview Up.
@@ -69,13 +69,13 @@ func (e *Engine) Plan(ctx context.Context) (Plan, error) {
 	if err != nil {
 		return Plan{}, fmt.Errorf("read migration history: %w", err)
 	}
-	pending, err := checkedPlanUp(migrations, history.Applied)
+	pending, err := checkedPlanUp(migrations, history.Records)
 	if err != nil && pending == nil {
 		return Plan{}, err
 	}
 
 	plan := Plan{History: history, Pending: pending}
-	if batchErr := checkBatches(migrations, history.Applied, history.Checkpoints, ""); batchErr != nil {
+	if batchErr := checkBatches(migrations, history.Records, history.Checkpoints, ""); batchErr != nil {
 		return Plan{}, batchErr
 	}
 	if !history.HasBatches && !history.CanCreate {
@@ -94,8 +94,10 @@ func (e *Engine) Plan(ctx context.Context) (Plan, error) {
 			}
 		}
 	}
-	for _, record := range history.Applied {
-		plan.CurrentVersion = max(plan.CurrentVersion, record.Version)
+	for _, record := range history.Records {
+		if record.Status == domain.StatusApplied {
+			plan.CurrentVersion = max(plan.CurrentVersion, record.Version)
+		}
 	}
 	plan.TargetVersion = plan.CurrentVersion
 	if len(pending) != 0 {
@@ -106,8 +108,8 @@ func (e *Engine) Plan(ctx context.Context) (Plan, error) {
 
 // Both the preview and the locked Up must reject the same plan. Retain the
 // pending list on a safety failure so the caller can show all blocked steps.
-func checkedPlanUp(migrations []domain.Migration, applied []domain.VersionRecord) ([]domain.Migration, error) {
-	pending, err := planUp(migrations, applied)
+func checkedPlanUp(migrations []domain.Migration, records []domain.VersionRecord) ([]domain.Migration, error) {
+	pending, err := planUp(migrations, records)
 	if err != nil {
 		return nil, fmt.Errorf("plan migrations: %w", err)
 	}

@@ -35,7 +35,7 @@ type Writer interface {
 	UnfinishedIndex(context.Context) (*audit.Event, error)
 	ExecIndex(context.Context, domain.Migration, domain.Direction) error
 	CheckIndex(context.Context, domain.Migration, domain.Direction) error
-	AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error)
+	VersionRecords(ctx context.Context) ([]domain.VersionRecord, error)
 	WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	MarkFailed(
 		ctx context.Context,

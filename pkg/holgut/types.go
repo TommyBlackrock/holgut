@@ -11,6 +11,10 @@ import (
 
 type MigrationType string
 
+// MigrationConflict exposes the two sides of a version conflict via errors.As.
+// SuggestedVersion is not reserved and is never applied automatically.
+type MigrationConflict = domain.MigrationConflict
+
 type BatchOptions = domain.BatchOptions
 type BatchProgress = domain.BatchProgress
 
@@ -69,6 +73,8 @@ type Report struct {
 type AuditEvent = audit.Event
 
 type StatusRow struct {
+	// Conflict provides comparison details for CheckStatus, not a new status.
+	Conflict     *MigrationConflict `json:"-"`
 	Batch        *BatchProgress
 	Checksum     string
 	LatestEvent  *AuditEvent

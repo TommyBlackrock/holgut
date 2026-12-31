@@ -24,6 +24,10 @@ test:
 test-race:
 	$(GO) test -race -count=100 ./...
 
+.PHONY: bench
+bench:
+	$(GO) test -run '^$$' -bench 'History$$' -benchmem -p 1 ./internal/source ./internal/engine
+
 .PHONY: test-integration
 test-integration: integration-up
 	HOLGUT_TEST_POSTGRES_DSN='$(POSTGRES_DSN)' $(GO) test -v ./test/integration -count=1

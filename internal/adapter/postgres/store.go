@@ -90,17 +90,16 @@ CREATE INDEX holgut_schema_migrations_status_version_idx
     ON %[1]s (status, version);
 `
 
-const appliedVersionsSQL = `
+const versionsSQL = `
 SELECT version, name, status, checksum, applied_at, updated_at, duration_ms, error_message
 FROM %s
-WHERE status = 'applied'
 ORDER BY version;
 `
 
-func (s *writer) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {
-	records, err := queryVersionRecords(ctx, s.db, fmt.Sprintf(appliedVersionsSQL, s.table))
+func (s *writer) VersionRecords(ctx context.Context) ([]domain.VersionRecord, error) {
+	records, err := queryVersionRecords(ctx, s.db, fmt.Sprintf(versionsSQL, s.table))
 	if err != nil {
-		return nil, fmt.Errorf("query applied versions: %w", err)
+		return nil, fmt.Errorf("query migration versions: %w", err)
 	}
 
 	return records, nil
@@ -112,14 +111,9 @@ func (s *Store) AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
 }
 
 func (s *Store) status(ctx context.Context, verbose bool) (records []domain.VersionRecord, events map[string]audit.Event, err error) {
-	const query = `
-SELECT version, name, status, checksum, applied_at, updated_at, duration_ms, error_message
-FROM %s
-ORDER BY version;
-`
 	_, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
 		var readErr error
-		records, readErr = queryVersionRecords(ctx, tx, fmt.Sprintf(query, historyTable(target.Schema)))
+		records, readErr = queryVersionRecords(ctx, tx, fmt.Sprintf(versionsSQL, historyTable(target.Schema)))
 		if readErr != nil {
 			return readErr
 		}

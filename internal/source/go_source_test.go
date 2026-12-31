@@ -73,11 +73,17 @@ func TestGoSourceAllReturnsDuplicateVersion(t *testing.T) {
 			Up:      noopMigrationFunc,
 			Down:    noopMigrationFunc,
 		},
+		{Version: "20260701125959", Name: "later", Up: noopMigrationFunc, Down: noopMigrationFunc},
 	})
 
 	_, err := src.All(context.Background())
 	if !errors.Is(err, ErrInvalidGoMigration) {
 		t.Fatalf("All() error = %v, want ErrInvalidGoMigration", err)
+	}
+	var c *domain.MigrationConflict
+	if !errors.Is(err, domain.ErrDuplicateMigrationVersion) || !errors.As(err, &c) ||
+		c.LocalName != "one" || c.OtherName != "two" || c.SuggestedVersion != "20260701130000" {
+		t.Fatalf("unexpected Go migration conflict: %v", err)
 	}
 }
 

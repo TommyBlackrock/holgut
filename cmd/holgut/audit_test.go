@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
+	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
 )
@@ -42,6 +43,37 @@ func TestAuditJSONLogs(t *testing.T) {
 		if !ok || !strings.HasSuffix(at, "Z") || record["level"] != "ERROR" || record["error_code"] == nil {
 			t.Fatalf("unexpected record: %v", record)
 		}
+	}
+}
+
+func TestConflictDiagnosticsDoNotEchoDriverErrors(t *testing.T) {
+	const version = "20260101000000"
+	conflict := domain.HistoryConflict(
+		domain.VersionRecord{Version: version, Name: "previous", Checksum: "private invalid checksum"},
+		domain.Migration{Version: version, Name: "edited"},
+	)
+	err := errors.Join(conflict, errors.New("private-target: SELECT private_data"))
+	code, out, diag := runPreview(t, &fakeMigrator{planErr: err}, "plan", "--format=json")
+	if code != exitError || out != "" || strings.Contains(diag, "private") ||
+		!strings.Contains(diag, "HG_CHANGED_MIGRATION") || !strings.Contains(diag, "previous") || !strings.Contains(diag, "edited") {
+		t.Fatalf("plan: %d %q %q", code, out, diag)
+	}
+	var stdout, stderr bytes.Buffer
+	a := newTestApp(&stdout, &stderr)
+	a.open = func(context.Context, string, holgut.Options) (migrator, error) {
+		return &fakeMigrator{upErr: err}, nil
+	}
+	code = a.run(t.Context(), []string{"up", "--dsn", "private-target", "--log-format=json"})
+	var record map[string]string
+	if code != exitError || stdout.Len() != 0 || strings.Contains(stderr.String(), "private") ||
+		json.Unmarshal(stderr.Bytes(), &record) != nil || record["error_code"] != "HG_CHANGED_MIGRATION" ||
+		!strings.Contains(record["msg"], version) {
+		t.Fatalf("up: %d %q %q", code, stdout.String(), stderr.String())
+	}
+	stderr.Reset()
+	a.databaseError("up", errors.Join(err, holgut.ErrOutcomeUnknown))
+	if !strings.Contains(stderr.String(), "outcome unknown") || strings.Contains(stderr.String(), "edited") {
+		t.Fatalf("outcome ambiguity must take precedence: %s", stderr.String())
 	}
 }
 

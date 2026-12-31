@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -104,6 +105,47 @@ func TestPostgresPlanReadOnly(t *testing.T) {
 	}
 	if _, err := writer.Up(ctx); !errors.Is(err, holgut.ErrTransactionControl) {
 		t.Fatalf("Up did not recheck new pending migration: %v", err)
+	}
+}
+
+func TestPostgresPlanQueryCountDoesNotGrowWithHistory(t *testing.T) {
+	ctx, db, schema := isolatedPostgres(t)
+	dir := t.TempDir()
+	opts := holgut.Options{MigrationsDir: dir}
+	writer, err := holgut.New(db, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries int
+	dsn := dsnWithSearchPath(t, os.Getenv(postgresDSNEnv), schema)
+	reader, err := holgut.New(openTracedDB(ctx, t, dsn, queryHook(func(string) { queries++ })), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var previous, baseline int
+	for _, n := range []int{1, 100} {
+		var version string
+		for i := previous; i < n; i++ {
+			version = start.Add(time.Duration(i) * time.Second).Format("20060102150405")
+			writeSQL(t, dir, version, "SELECT 1;", "SELECT 2;")
+		}
+		if r, err := writer.Up(ctx); err != nil || len(r.Applied) != n-previous {
+			t.Fatalf("seed %d versions: applied=%d err=%v", n, len(r.Applied), err)
+		}
+		queries = 0
+		plan, err := reader.Plan(ctx)
+		if err != nil || len(plan.Pending) != 0 || plan.CurrentVersion != version {
+			t.Fatalf("plan with %d versions: current=%q pending=%d err=%v", n, plan.CurrentVersion, len(plan.Pending), err)
+		}
+		if previous == 0 {
+			baseline = queries
+		}
+		if queries == 0 || queries != baseline {
+			t.Fatalf("plan with %d versions: got %d queries, baseline %d", n, queries, baseline)
+		}
+		t.Logf("applied versions: %d, queries: %d", n, queries)
+		previous = n
 	}
 }
 

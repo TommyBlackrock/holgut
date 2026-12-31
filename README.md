@@ -89,6 +89,16 @@ This creates a timestamped file such as:
 migrations/20260701153000_init_schema.sql
 ```
 
+Versions use UTC with one-second precision. In a shared directory, two
+`holgut create` commands for the same second compete for one version, even
+with different names. The losing command exits with code 1. Retry in the
+next second. Holgut never overwrites a file or silently increments a version.
+
+During creation, Holgut reserves the version with an empty directory named
+`.holgut-<version>.lock`. An abrupt exit can leave this directory behind.
+It is ignored by migration discovery and does not block later timestamps.
+Separate checkouts do not share reservations; run `holgut validate` after merging.
+
 Edit the migration:
 
 ```sql
@@ -256,6 +266,42 @@ For SQL or compiled Go migrations, call `plan, err := migrator.Plan(ctx)`.
 Check the error before using the result. A plan is a snapshot, not a rehearsal:
 it cannot prove SQL validity, write permissions or execution time. A later
 `up` rebuilds the plan against the current history under the advisory lock.
+
+### Resolving migration conflicts
+
+After merging branches, run `holgut validate` on the combined directory, then
+`holgut status --strict` and `holgut plan` against each deployment target.
+Validation can find duplicate SQL versions offline. Only a database comparison
+can detect changes to applied history or a new migration below the current version.
+
+| Diagnostic | What to check |
+| --- | --- |
+| `HG_DUPLICATE_VERSION` | Two files or Go registrations share a version. Identify which change, if any, is unpublished. |
+| `HG_CHANGED_MIGRATION` | Compare the local and recorded checksums. Restore the original migration and put further changes in a new one. |
+| `HG_ORPHANED_MIGRATION` | Restore the missing migration from the release that supplied the recorded version. |
+| `HG_OUT_OF_ORDER` | A local change precedes the highest applied version. Review both migrations and their dependencies. |
+
+For a duplicate or an out-of-order change, Holgut may suggest a UTC version
+one second after the latest version it can see. Online planning includes failed
+and rolled-back versions in this limit, but does not treat them as applied.
+Offline validation sees only local files. The suggestion is not reserved.
+**Use it only for an unpublished change that has never run in any environment.**
+Recheck dependent versions (including `RequiresBatch`), validate and plan again.
+If both branches have shipped, reconcile their histories before deploying.
+Holgut never renumbers files, edits history or marks a conflict as applied.
+
+In Go, use `errors.Is` with `holgut.ErrDuplicateMigrationVersion`,
+`holgut.ErrChangedMigration`, `holgut.ErrOrphanedMigration` or
+`holgut.ErrOutOfOrderMigration`. Use `errors.As` to inspect the conflict
+without parsing the diagnostic text:
+
+```go
+var conflict *holgut.MigrationConflict
+if errors.As(err, &conflict) {
+    log.Printf("%s: version %s, local %q, other %q",
+        conflict.Code(), conflict.Version, conflict.LocalName, conflict.OtherName)
+}
+```
 
 ## PostgreSQL Preflight
 
@@ -927,6 +973,31 @@ Build the Docker image:
 ```bash
 make docker-build
 ```
+
+### Migration History Benchmarks
+
+Run `make bench` without PostgreSQL. Each operation processes an entire history
+of 100, 1,000 or 5,000 versions. The two packages run sequentially. Fixture
+generation, temporary directory cleanup and database access are not timed.
+
+- `BenchmarkSQLHistory/files=N/All` reads short SQL files, parses both sections,
+  checks safety rules and computes checksums. Each file inserts one item in
+  Up and deletes it by ID in Down.
+- `BenchmarkSQLHistory/files=N/Validate` scans the same directory and checks the
+  validation report. It does not retain migration bodies or compute checksums.
+- `BenchmarkPlanHistory` calls `Engine.Plan` with sorted, in-memory migrations
+  and 0%, 90% or 100% already applied. It measures planning, not CLI latency.
+
+For comparisons, use the same Go version, hardware and filesystem, record
+the commit and keep the raw output from each run:
+
+```bash
+go test -run '^$' -bench 'History$' -benchmem -p 1 -count 5 ./internal/source ./internal/engine
+```
+
+Compare `ns/op`, `B/op` (bytes allocated, not peak memory) and `allocs/op`.
+File reads can benefit from the OS cache. The PostgreSQL integration suite
+checks query counts separately with one and 100 applied versions.
 
 ## Project Layout
 

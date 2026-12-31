@@ -61,7 +61,7 @@ func TestRedoPreflightsUpBeforeRollingBack(t *testing.T) {
 	if !errors.Is(err, blocked) || len(report.RolledBack) != 0 {
 		t.Fatalf("Redo() = %+v, %v", report, err)
 	}
-	want := []string{"source.all", "lock.acquire", "store.prepare", "store.applied_versions", "lock.release"}
+	want := []string{"source.all", "lock.acquire", "store.prepare", "store.version_records", "lock.release"}
 	if !slices.Equal(recorder.calls, want) {
 		t.Fatalf("unexpected side effects: %v", recorder.calls)
 	}
@@ -112,7 +112,7 @@ func TestEngineUpAppliesPendingMigrations(t *testing.T) {
 		"source.all",
 		"lock.acquire",
 		"store.prepare",
-		"store.applied_versions",
+		"store.version_records",
 		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:up",
@@ -182,7 +182,7 @@ func TestEngineUpMarksFailedAndStopsWhenMigrationFails(t *testing.T) {
 		"source.all",
 		"lock.acquire",
 		"store.prepare",
-		"store.applied_versions",
+		"store.version_records",
 		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120001:up",
@@ -250,7 +250,7 @@ func TestEngineDownRollsBackLatestAppliedMigration(t *testing.T) {
 		"source.all",
 		"lock.acquire",
 		"store.prepare",
-		"store.applied_versions",
+		"store.version_records",
 		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
@@ -321,7 +321,7 @@ func TestEngineDownMarksFailedWhenRollbackMigrationFails(t *testing.T) {
 		"source.all",
 		"lock.acquire",
 		"store.prepare",
-		"store.applied_versions",
+		"store.version_records",
 		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
@@ -388,7 +388,7 @@ func TestEngineRedoRollsBackAndAppliesLatestMigration(t *testing.T) {
 		"source.all",
 		"lock.acquire",
 		"store.prepare",
-		"store.applied_versions",
+		"store.version_records",
 		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
@@ -579,6 +579,30 @@ func TestEngineStatusReturnsMergedStatusRows(t *testing.T) {
 	}
 }
 
+func TestStatusConflictWithMissingHead(t *testing.T) {
+	files := []domain.Migration{
+		newMigration("20260101000000", "rollback", "a"),
+		newMigration("20260101000001", "attempted", "b"),
+		newMigration("20260101000002", "hotfix", "c"),
+		newMigration("20260101000003", "other", "d"),
+	}
+	records := []domain.VersionRecord{
+		{Version: files[0].Version, Status: domain.StatusRolledBack, Checksum: "a"},
+		newAppliedRecord("20260101235959", "head", "x"),
+	}
+	events := map[string]audit.Event{files[1].Version: {Result: audit.Started}}
+	rows := buildStatusRows(files, records, events)
+	for i, want := range []string{"", "", "20260102000000", "20260102000001"} {
+		c := rows[i].Conflict
+		if c == nil || !errors.Is(c, ErrOutOfOrderMigration) || c.SuggestedVersion != want || c.OtherName != "head" {
+			t.Errorf("row %d: %v, want suggestion %q", i, c, want)
+		}
+	}
+	if c := rows[4].Conflict; c == nil || !errors.Is(c, ErrOrphanedMigration) || c.SuggestedVersion != "" {
+		t.Fatalf("missing head: %v", c)
+	}
+}
+
 func TestEngineDBVersionReturnsCurrentVersion(t *testing.T) {
 	recorder := &callRecorder{}
 
@@ -709,8 +733,8 @@ func (s *fakeStore) PrepareResume(ctx context.Context) (Writer, error) {
 	return s.Prepare(ctx)
 }
 
-func (s *fakeStore) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {
-	s.recorder.add("store.applied_versions")
+func (s *fakeStore) VersionRecords(ctx context.Context) ([]domain.VersionRecord, error) {
+	s.recorder.add("store.version_records")
 
 	if s.appliedErr != nil {
 		return nil, s.appliedErr

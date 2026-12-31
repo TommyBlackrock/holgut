@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,42 @@ func TestRunCreateUsesGenerator(t *testing.T) {
 	}
 	if stdout.String() != "created db/migrations/20260720000000_add_users.sql\n" {
 		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestCreateVersionCollision(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(context.Context, string, holgut.Options) (migrator, error) {
+		t.Fatal("create must not open a database")
+		return nil, nil
+	}
+	clock := generator.ClockFunc(func() time.Time {
+		return time.Date(2026, 7, 21, 3, 4, 5, 0, time.UTC)
+	})
+	app.createSQL = func(dir, name string) (generator.MigrationFile, error) {
+		return generator.New(dir, clock).CreateSQL(name)
+	}
+	run := func(name string) int {
+		stdout.Reset()
+		stderr.Reset()
+		return app.run(t.Context(), []string{"create", "--dir", dir, name})
+	}
+	want := "created " + filepath.Join(dir, "20260721030405_first.sql") + "\n"
+	if code := run("first"); code != exitSuccess || stdout.String() != want || stderr.Len() != 0 {
+		t.Fatalf("first create: exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
+	if code := run("second"); code != exitError || stdout.Len() != 0 ||
+		!strings.Contains(stderr.String(), "20260721030405") || !strings.Contains(stderr.String(), "retry") {
+		t.Fatalf("second create: exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCreateHelpExplainsDraft(t *testing.T) {
+	code, out, diag := runOffline(t, "create", "--help")
+	if code != exitSuccess || out != "" || !strings.Contains(diag, "Up and Down") || !strings.Contains(diag, "holgut validate") {
+		t.Fatalf("create help: exit %d, stdout %q, stderr %q", code, out, diag)
 	}
 }
 

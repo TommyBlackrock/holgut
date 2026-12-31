@@ -28,7 +28,7 @@ func (s *Store) ReadHistory(ctx context.Context) (engine.History, error) {
 		if err != nil {
 			return err
 		}
-		h.Applied, err = queryVersionRecords(ctx, tx, fmt.Sprintf(appliedVersionsSQL, historyTable(h.Schema)))
+		h.Records, err = queryVersionRecords(ctx, tx, fmt.Sprintf(versionsSQL, historyTable(h.Schema)))
 		if err == nil && h.HasEventMode && h.ValidEvents && h.CanReadEvents {
 			var unfinished *audit.Event
 			unfinished, err = unfinishedIndex(ctx, tx, eventsTable(h.Schema))
