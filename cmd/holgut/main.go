@@ -432,7 +432,7 @@ func (a app) printStatus(rows []holgut.StatusRow) error {
 func (a app) printUsage() {
 	writeln(a.stderr, `Usage:
   holgut create [flags] <name>
-  holgut validate [flags] [--format text|json] [--strict]
+  holgut validate [flags] [--format text|json|sarif] [--strict]
   holgut plan [flags] [--format text|json] [--strict]
   holgut preflight [flags] [--format text|json] [--strict]
   holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
@@ -475,7 +475,7 @@ Migration audit (up, down, redo, resume, cancel):
 
 Validation, planning and status:
   --dry-run                       preview up without applying migrations
-  --format <text|json>            output format, default text
+  --format <text|json|sarif>      output format, default text; sarif for validate only
   --verbose                       include latest audit events in status
   --strict                        fail on warnings, or on inconsistent/incomplete status`)
 }

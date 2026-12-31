@@ -21,6 +21,7 @@ Current scope:
 - Advisory lock protection for migration runs.
 - Optional transaction-local PostgreSQL statement and lock timeouts.
 - Migration checksums and read-only history checks for CI with `status --strict`.
+- Offline SQL validation with text, JSON and SARIF 2.1.0 reports.
 - Append-only migration attempt events and structured text or JSON logs.
 - Opt-in concurrent B-tree index migrations with catalog checks and explicit recovery.
 - Opt-in PostgreSQL backfills with atomic per-batch checkpoints and dependency checks.
@@ -205,7 +206,7 @@ Comments and empty statements alone do not count as SQL. Comments before `Up`
 are allowed, but SQL is not. A directive must occupy its own line outside
 quoted strings, quoted identifiers, dollar-quoted bodies, and block comments.
 
-Text (default) and JSON list findings in path, line, column, and code order.
+Text (default), JSON and SARIF list findings in path, line, column, and code order.
 Line and column numbers start at 1. JSON writes one report to stdout, including
 when validation fails. For example, an empty directory produces:
 
@@ -231,6 +232,29 @@ Use the built binary in CI to preserve exit codes. Warnings alone return
 `0` unless `--strict` is set. Validation errors, unreadable directories, and
 strict-mode warnings return `1`. Invalid arguments or configuration return
 `2` with a diagnostic on stderr. Strict mode does not change the report.
+
+### SARIF reports for CI
+
+Run from the repository root so that file paths match the checkout:
+
+```bash
+holgut validate --dir ./migrations --format sarif --strict > holgut.sarif
+```
+
+Only `validate` supports `--format sarif`. Holgut writes one [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/sarif-v2.1.0-os.html)
+document to stdout, with the same findings and safety exceptions as JSON.
+File results identify the rule, severity, SQL direction when known, and
+one-based line and Unicode column. Directory diagnostics have no source line.
+An analysis with no findings has an empty `results` array.
+
+Paths inside the working directory are relative, URI-encoded and resolved
+through symlinks. For files outside that directory, the report uses the
+input filename relative to `%MIGRATIONSDIR%` instead of an absolute host path.
+Keep migrations inside the checkout for [GitHub code scanning](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support).
+
+Holgut does not upload reports. Configure CI to collect a completed report
+even when findings cause exit code `1`, and keep the validation exit status
+as the check result. Do not redirect stderr into the report.
 
 ## Migration Plans
 
@@ -719,7 +743,7 @@ Environment variables in string fields are expanded with `$VAR` syntax.
 
 ```text
 holgut create [flags] <name>
-holgut validate [flags] [--format text|json] [--strict]
+holgut validate [flags] [--format text|json|sarif] [--strict]
 holgut plan [flags] [--format text|json] [--strict]
 holgut preflight [flags] [--format text|json] [--strict]
 holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]

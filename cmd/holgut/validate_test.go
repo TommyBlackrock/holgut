@@ -36,9 +36,9 @@ func TestValidateMergeConflict(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, format := range []string{"text", "json"} {
+	for _, format := range []string{"text", "json", "sarif"} {
 		code, out, diag := runOffline(t, "validate", "--dir", dir, "--format", format)
-		if code != exitError || diag != "" || strings.Contains(out, "private") || format == "json" && !json.Valid([]byte(out)) {
+		if code != exitError || diag != "" || strings.Contains(out, "private") || format != "text" && !json.Valid([]byte(out)) {
 			t.Fatalf("%s: exit=%d stdout=%q stderr=%q", format, code, out, diag)
 		}
 		for _, want := range []string{"HG_DUPLICATE_VERSION", first, second, "20270101000000", "never applied"} {
@@ -157,7 +157,7 @@ func TestValidateSameFindingsInTextAndJSON(t *testing.T) {
 
 func TestValidateStrictOnlyChangesExitCode(t *testing.T) {
 	dir := t.TempDir()
-	for _, format := range []string{"text", "json"} {
+	for _, format := range []string{"text", "json", "sarif"} {
 		args := []string{"validate", "--dir", dir, "--format", format}
 		code, out, diag := runOffline(t, args...)
 		if code != exitSuccess || out == "" || diag != "" {
@@ -180,6 +180,8 @@ func TestValidateUsage(t *testing.T) {
 		{"validate", "--type", "go"},
 		{"validate", "file.sql"},
 		{"create", "--format=json", "demo"},
+		{"plan", "--format=sarif", "--dsn", "unused"},
+		{"status", "--format=sarif", "--dsn", "unused"},
 		{"up", "--strict", "--dsn", "unused"},
 	} {
 		code, out, diag := runOffline(t, args...)
@@ -192,7 +194,7 @@ func TestValidateUsage(t *testing.T) {
 func TestValidateHelp(t *testing.T) {
 	for _, arg := range []string{"--help", "-h", "help"} {
 		code, out, diag := runOffline(t, "validate", arg)
-		if code != exitSuccess || out != "" || diag == "" {
+		if code != exitSuccess || out != "" || !strings.Contains(diag, "holgut validate [flags] [--format text|json|sarif]") {
 			t.Errorf("validate %s: exit %d, stdout %q, stderr %q", arg, code, out, diag)
 		}
 	}
@@ -204,7 +206,7 @@ func (w brokenOutput) Write([]byte) (int, error) { return 0, w.err }
 
 func TestValidateOutputFailure(t *testing.T) {
 	dir := t.TempDir()
-	for _, format := range []string{"text", "json"} {
+	for _, format := range []string{"text", "json", "sarif"} {
 		var stdout, stderr bytes.Buffer
 		app := newTestApp(&stdout, &stderr)
 		app.stdout = brokenOutput{errors.New("broken pipe")}
