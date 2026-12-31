@@ -10,6 +10,22 @@ import (
 
 const defaultFilePerm = 0o600
 
+func TestRequiresBatchOffline(t *testing.T) {
+	dir := t.TempDir()
+	const plain = "-- +holgut Up\nSELECT 1;\n-- +holgut Down\nSELECT 2;\n"
+	writeFile(t, dir, "20261231120000_regular.sql", plain)
+	writeFile(t, dir, "20261231120001_later.sql",
+		"-- +holgut RequiresBatch 20261231120000\n-- +holgut RequiresBatch 20261231110000\n"+plain)
+	s := NewSQL(dir, false)
+	report, err := s.Validate(t.Context())
+	if err != nil || report.Errors != 2 || report.Findings[0].Code != "HG_BATCH_DEPENDENCY" {
+		t.Fatalf("%+v: %v", report, err)
+	}
+	if _, err := s.All(t.Context()); err == nil {
+		t.Fatal("unexpectedly accepted invalid dependencies")
+	}
+}
+
 func TestSQLSourceAll(t *testing.T) {
 	dir := t.TempDir()
 

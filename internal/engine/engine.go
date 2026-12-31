@@ -17,12 +17,41 @@ import (
 const lockReleaseTimeout = 5 * time.Second
 
 type Engine struct {
-	resumeRunID string
-	metadata    audit.Metadata
-	logger      *slog.Logger
-	source      Source
-	store       Store
-	locker      Locker
+	timeouts     domain.MigrationTimeouts
+	batch        domain.BatchOptions
+	batchVersion string
+	resumeRunID  string
+	metadata     audit.Metadata
+	logger       *slog.Logger
+	source       Source
+	store        Store
+	locker       Locker
+}
+
+func (e Engine) WithMigrationTimeouts(timeouts domain.MigrationTimeouts) *Engine {
+	e.timeouts = timeouts
+	return &e
+}
+
+func (e Engine) WithBatch(o domain.BatchOptions) *Engine {
+	e.batch = o.Defaults()
+	return &e
+}
+
+func (e Engine) Resume(ctx context.Context, version string) (Report, error) {
+	if version == "" || e.resumeRunID != "" {
+		return Report{}, audit.ErrBatchConflict
+	}
+	e.batchVersion = version
+	return e.runLocked(ctx, "resume")
+}
+
+func (e Engine) CancelBatch(ctx context.Context, version string) (Report, error) {
+	if version == "" || e.resumeRunID != "" {
+		return Report{}, audit.ErrBatchConflict
+	}
+	e.batchVersion = version
+	return e.runLocked(ctx, "cancel")
 }
 
 type Report struct {
@@ -81,11 +110,14 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 	}()
 
 	prepare := store.Prepare
-	if e.resumeRunID != "" {
+	if e.resumeRunID != "" || e.batchVersion != "" {
 		prepare = store.PrepareResume
 	}
 	writer, err := prepare(ctx)
 	if err != nil {
+		if e.batchVersion != "" && errors.Is(err, audit.ErrRecoveryRequired) {
+			return report, audit.ErrBatchUnavailable
+		}
 		return report, fmt.Errorf("prepare migration target: %w", err)
 	}
 	applied, err := writer.AppliedVersions(ctx)
@@ -104,7 +136,36 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		}
 		report.RunID = unfinished.RunID
 	}
-	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command, resume: unfinished}
+	checkpoints, err := writer.BatchCheckpoints(ctx)
+	if err != nil {
+		return report, err
+	}
+	if checkpoints == nil {
+		checkpoints = make(map[string]domain.Checkpoint)
+	}
+	if err := checkBatches(migrations, applied, checkpoints, e.batchVersion); err != nil {
+		return report, err
+	}
+	var resumed *domain.Checkpoint
+	if e.batchVersion != "" {
+		p, ok := checkpoints[e.batchVersion]
+		if !ok || p.State == domain.BatchCompleted {
+			return report, audit.ErrBatchConflict
+		}
+		if command == "cancel" {
+			p.RunID = report.RunID
+			p.State = domain.BatchCancelled
+			p.ErrorCode = "BATCH_CANCELLED"
+			p.Revision++
+			return report, writer.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+				return tx.SaveBatch(ctx, p, "cancel", e.batch, e.metadata)
+			})
+		}
+		command = string(p.Direction)
+		resumed = &p
+	}
+	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command,
+		resume: unfinished, timeouts: e.timeouts, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
 	var current, prior string
 	for _, record := range applied {
 		if record.Version > current {
@@ -114,10 +175,14 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		}
 	}
 	if command == "up" {
-		if unfinished != nil {
+		if unfinished != nil || resumed != nil {
 			// Reconcile only this version. Later files may not be safe to run.
+			through := e.batchVersion
+			if unfinished != nil {
+				through = unfinished.Version
+			}
 			migrations = slices.DeleteFunc(slices.Clone(migrations), func(m domain.Migration) bool {
-				return m.Version > unfinished.Version
+				return m.Version > through
 			})
 		}
 		report.Planned, err = checkedPlanUp(migrations, applied)
@@ -126,6 +191,9 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		}
 		if unfinished != nil && len(report.Planned) != 1 {
 			return report, audit.ErrRecoveryRequired
+		}
+		if resumed != nil && (len(report.Planned) != 1 || report.Planned[0].Version != resumed.Version) {
+			return report, audit.ErrBatchConflict
 		}
 		for _, migration := range report.Planned {
 			if err := run.step(ctx, migration, domain.DirectionUp, current, migration.Version); err != nil {
@@ -142,6 +210,9 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		return report, fmt.Errorf("plan %s migration: %w", command, err)
 	}
 	report.Planned = []domain.Migration{migration}
+	if resumed != nil && migration.Version != resumed.Version {
+		return report, audit.ErrBatchConflict
+	}
 	// Check both halves of redo before rolling back a working version.
 	if command == "redo" {
 		err = errors.Join(migration.DownBlocked, migration.UpBlocked)
@@ -243,12 +314,13 @@ func buildStatusRows(
 		} else {
 			name = migration.Name
 
-			if record.Status == domain.StatusApplied && migration.Checksum != record.Checksum {
+			if (record.Status == domain.StatusApplied || record.Batch != nil) && migration.Checksum != record.Checksum {
 				status = domain.StatusChanged
 			}
 		}
 
 		rows = append(rows, domain.StatusRow{
+			Batch:        record.Batch,
 			Version:      record.Version,
 			Checksum:     record.Checksum,
 			Name:         name,

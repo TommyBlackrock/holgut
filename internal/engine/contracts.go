@@ -30,6 +30,8 @@ type EventWriter interface {
 
 type Writer interface {
 	EventWriter
+	BatchCheckpoints(context.Context) (map[string]domain.Checkpoint, error)
+	EnsureBatchTables(context.Context) error
 	UnfinishedIndex(context.Context) (*audit.Event, error)
 	ExecIndex(context.Context, domain.Migration, domain.Direction) error
 	CheckIndex(context.Context, domain.Migration, domain.Direction) error
@@ -45,7 +47,10 @@ type Writer interface {
 
 type TxStore interface {
 	EventWriter
-	ExecMigration(context.Context, domain.Migration, domain.Direction) error
+	StartBatch(context.Context, domain.Migration, *domain.Checkpoint, domain.BatchOptions) error
+	ExecBatch(context.Context, domain.Migration, *domain.Checkpoint, domain.BatchOptions) error
+	SaveBatch(context.Context, domain.Checkpoint, string, domain.BatchOptions, audit.Metadata) error
+	ExecMigration(context.Context, domain.Migration, domain.Direction, domain.MigrationTimeouts) error
 	MarkApplied(context.Context, domain.Migration, time.Duration) error
 	MarkRolledBack(context.Context, domain.Migration, time.Duration) error
 }

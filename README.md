@@ -17,11 +17,13 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
+- `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `resume`, `cancel`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
-- Migration checksums.
+- Optional transaction-local PostgreSQL statement and lock timeouts.
+- Migration checksums and read-only history checks for CI with `status --strict`.
 - Append-only migration attempt events and structured text or JSON logs.
 - Opt-in concurrent B-tree index migrations with catalog checks and explicit recovery.
+- Opt-in PostgreSQL backfills with atomic per-batch checkpoints and dependency checks.
 - UTF-8 validation for SQL migration files, enabled by default.
 - UTC timestamps in public status output.
 
@@ -286,7 +288,7 @@ Without assertions, Holgut uses the current database and first usable schema.
 | Missing history or audit table | `USAGE` and `CREATE` on the schema to initialize the missing tables |
 | Existing history | Schema `USAGE` and `SELECT`, `INSERT`, `UPDATE` on `holgut_schema_migrations` |
 | Existing audit table | `SELECT` and `INSERT` on `holgut_migration_events`; no update or delete grant needed |
-| Read-only commands | Schema `USAGE` and permission to read existing history; `status --verbose` also reads existing audit events |
+| Read-only commands | Schema `USAGE` and permission to read existing history and batch metadata; `status --verbose` and `status --strict` also need `SELECT` on existing audit events |
 
 Preflight checks the session's default read-only mode, recovery state, history
 column types and nullability, and a usable unique key on `version`. An unusable
@@ -455,6 +457,119 @@ CREATE INDEX holgut_events_non_tx ON holgut_migration_events (event_id DESC)
 COMMIT;
 ```
 
+## Batched Migrations
+
+Use a `Batch` migration for a large, keyed update that can safely become
+visible in stages. **Only each batch is atomic.** Ordinary migrations keep
+their existing transaction boundaries, even when you pass batch flags.
+
+For example, add a new, initially empty `normalized_email` column in an
+earlier migration. In `20261231120000_backfill_email.sql`:
+
+```sql
+-- +holgut Batch users id
+-- +holgut Up
+UPDATE users SET normalized_email = lower(email) WHERE id = ANY($1::bigint[]);
+-- +holgut Down
+UPDATE users SET normalized_email = NULL WHERE id = ANY($1::bigint[]);
+```
+
+The template accepts one UPDATE in each direction. Use unquoted lowercase
+ASCII identifiers in the header, the same table and key in both statements,
+and exactly the key predicate shown above. The assignment must target one
+non-key column. Supported expressions are a column, an integer, NULL, a
+column plus or minus a nonnegative integer, or lower/upper/btrim of a column.
+Extra statements, arbitrary predicates and `NoTransaction` are rejected.
+Holgut does not rewrite unbounded SQL or split an arbitrary file into chunks.
+
+The target must be a visible, permanent PostgreSQL table in the current schema,
+without inheritance, partitioning or active row-level security. The cursor
+must be its single-column smallint, integer or bigint primary key. Use a
+stable key and a trusted search path. The runner captures the maximum key at
+the start of Up, locks the next ordered keys with `FOR UPDATE`, and passes
+them as one array parameter. Down uses the original upper bound in reverse.
+There is one worker and one partition (`all`), with no OFFSET or skipped locks.
+
+This is **not** a snapshot. Deleted rows disappear; inserts above the upper
+bound are excluded. Do not move keys or insert/reuse keys in the scanned
+range. Coordinate concurrent writes, including late commits and triggers,
+with the application. Design an idempotent update and a safe compensation.
+Down in this example clears the new column; it cannot recover overwritten
+values. Back up any data you need to restore.
+
+### Running and resuming
+
+```bash
+holgut validate --dir ./migrations
+holgut plan --dsn "$DB_DSN" --dir ./migrations
+holgut up --dsn "$DB_DSN" --batch-size 500 --batch-limit 2 --batch-delay 100ms
+holgut status --dsn "$DB_DSN" --verbose --format json
+# Only when the version is incomplete:
+holgut resume --dsn "$DB_DSN" --version 20261231120000 --batch-size 250
+# Review and apply any later migrations separately:
+holgut up --dsn "$DB_DSN"
+```
+
+| Flag | Default | Scope |
+| --- | --- | --- |
+| `--batch-size` | 1000 | Rows per transaction, 1 to 100000 |
+| `--batch-limit` | 0 | Pause after N batches per step; 0 means unlimited |
+| `--batch-delay` | 0 | Wait between commits, outside the transaction |
+| `--batch-timeout` | 1h | Overall budget per batch step, including delays |
+| `--batch-statement-timeout` | 30s | Transaction-local statement timeout |
+| `--batch-lock-timeout` | 3s | Transaction-local lock timeout, not the advisory lock |
+
+These flags apply to `up`, `down`, `redo`, and `resume`. In Go, configure
+`holgut.Options{Batch: holgut.BatchOptions{Size: 500, Limit: 2}}`, inspect
+`StatusRow.Batch`, and use `Migrator.Resume(ctx, version)` or
+`Migrator.CancelBatch(ctx, version)`. Zero values select defaults.
+
+- SIGINT/SIGTERM requests a stop at a transaction boundary. A deliberate
+  pause returns exit code 1 (`errors.Is(err, holgut.ErrBatchPaused)`), so
+  deployment scripts cannot mistake partial progress for success.
+- `holgut cancel --dsn "$DB_DSN" --version 20261231120000` marks a stopped
+  batch cancelled under the same advisory lock. It does not kill a running
+  session, undo committed rows, discard the cursor, or unblock later steps.
+- After a failure, repair the cause first. After a disconnect or an unknown
+  commit outcome, inspect `status --verbose` and confirm the previous runner
+  has stopped. A stale `running` checkpoint can be resumed. Never edit the
+  migration, replace the target table or reset the cursor to force a retry.
+- `resume` continues only the specified unfinished version in its stored
+  direction, including after cancellation. A paused Down still has an
+  applied history row. After resuming the Down half of a redo, run `up`
+  separately. A completed Up is skipped by subsequent `up` runs.
+
+### Progress and dependencies
+
+The first Batch creates `holgut_batch_progress` and `holgut_batch_events`.
+Grant schema CREATE for bootstrap, SELECT and INSERT on both tables, and
+UPDATE on progress. Keep both tables with migration history when backing up.
+The data change and revision-checked cursor commit together. Only the final
+batch also commits the version change and success event. Progress includes
+direction, state, cursor, upper bound, rows processed, batch count, failures,
+run ID and UTC update time. Logs include elapsed time, rows per second and
+an approximate ETA from PostgreSQL statistics when available. The batch
+journal records control actions, size and delay. A paused attempt ends with
+`BATCH_PAUSED` in the migration audit, not an applied version.
+
+Declare a dependency before Up in a **later** SQL file, for example:
+
+```sql
+-- +holgut RequiresBatch 20261231120000
+-- +holgut Up
+ALTER TABLE users ALTER COLUMN normalized_email SET NOT NULL;
+-- +holgut Down
+ALTER TABLE users ALTER COLUMN normalized_email DROP NOT NULL;
+```
+
+Offline validation requires an earlier Batch file. At runtime, an unfinished
+batch blocks normal migration runs and planning. A dependent step rechecks
+completion before executing. Missing or unreadable progress, a changed
+file or a different target table must be investigated, not bypassed.
+Completion does not prove a business invariant: verify NULLs and new writes
+before adding the constraint. Rehearse with representative data and measure
+application latency, WAL and replication lag before choosing production limits.
+
 ## Go Migrations
 
 Go migrations are supported through the public Go API.
@@ -535,6 +650,8 @@ dsn: $DB_DSN
 migrations_dir: ./migrations
 migrations_type: sql
 advisory_lock_timeout: 30s
+statement_timeout: 2m
+lock_timeout: 3s
 validate_utf8: true
 ```
 
@@ -562,7 +679,9 @@ holgut preflight [flags] [--format text|json] [--strict]
 holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
 holgut down [flags] [--resume-run <id>]
 holgut redo [flags]
-holgut status [flags] [--verbose] [--format text|json]
+holgut resume --version <14-digit-version> [flags]
+holgut cancel --version <14-digit-version> [flags]
+holgut status [flags] [--strict] [--verbose] [--format text|json]
 holgut dbversion [flags]
 ```
 
@@ -576,14 +695,14 @@ Common flags:
 --dir <path>                    migrations directory, default ./migrations
 --type <sql|go>                 migration type, default sql
 --validate-utf8=<true|false>    validate SQL migration files as UTF-8
---advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
+--advisory-lock-timeout <dur>   wait for a migration lock, default 30s
 ```
 
 Exit codes:
 
 ```text
 0   success
-1   execution, validation, planning or preflight error, or a warning in strict mode
+1   execution or check failure, including strict warnings or inconsistent status
 2   usage or configuration error
 ```
 
@@ -595,7 +714,7 @@ migrations are pending and the current version is empty.
 
 ## Advisory Lock Timeout
 
-`up`, `down`, and `redo` wait up to 30 seconds by default to check out a connection
+`up`, `down`, `redo`, `resume`, and `cancel` wait up to 30 seconds by default to check out a connection
 and acquire the PostgreSQL advisory lock. The limit does not apply to opening the
 initial database connection, loading files, running migrations, or waiting for table locks.
 The command keeps a single session for the lock and all transactions, including both
@@ -615,6 +734,38 @@ and SIGTERM by canceling the operation and attempting to release the lock.
 Use a direct PostgreSQL connection or a session pool. PgBouncer transaction pooling
 does not support session-level advisory locks. All runners managing the same history
 must use the same lock ID. Do not release Holgut's lock from a migration.
+
+## Transactional Migration Timeouts
+
+For ordinary SQL and Go migrations, set a time limit per PostgreSQL
+statement and a separate limit per lock acquisition. For example:
+
+```bash
+holgut up --config ./holgut.yaml --statement-timeout 90s --lock-timeout 2s
+```
+
+| CLI flag | YAML key | Go option |
+| --- | --- | --- |
+| `--statement-timeout` | `statement_timeout` | `Options.StatementTimeout` |
+| `--lock-timeout` | `lock_timeout` | `Options.LockTimeout` |
+
+Flags override YAML independently. Use Go durations in whole milliseconds
+from `1ms` to `24h`. Omit a setting (zero in the Go API) to inherit the
+session's value. Explicit zero is rejected in YAML and on the CLI. Invalid
+Go options match `errors.Is(err, holgut.ErrInvalidMigrationTimeout)`.
+
+Holgut sets the limits locally inside each transaction for `up`, `down`
+and both halves of `redo`. They also cover the version and success event
+writes in that transaction. Commit or rollback restores the previous
+settings. Neither limit bounds an entire migration, time spent in Go code,
+waiting for Holgut's advisory lock, or operations outside that transaction.
+Use a shorter lock timeout than statement timeout to distinguish contention
+from long execution. The audit records the PostgreSQL SQLSTATE, such as
+`55P03` for a lock timeout or `57014` for a cancelled statement.
+
+Batch steps use their own `--batch-statement-timeout` and `--batch-lock-timeout`.
+Concurrent indexes run outside a transaction and retain the session's
+settings. The two flags above are not accepted for dry runs or recovery.
 
 ## Migration State
 
@@ -638,12 +789,39 @@ The state table tracks:
 The `status` command merges filesystem migrations and database records. It can report pending,
 applied, failed, rolled back, changed, and orphaned migrations.
 
-If a `down` transaction fails and rolls back, the migration stays applied. Holgut returns the
+For ordinary transactional migrations, if a `down` transaction fails and rolls back, the migration stays applied. Holgut returns the
 error without changing the recorded version or checksum. A subsequent `up` skips that version.
 The same rule applies to the first step of `redo`. If the rollback succeeds but reapplying
 the migration fails and rolls back, the migration is marked failed and can be retried with `up`.
 
 All public status timestamps are formatted in UTC.
+
+### Checking History in CI
+
+```sh
+holgut status --dsn "$DB_DSN" --dir ./migrations --strict --format=json
+```
+
+Plain `status` is informational. With `--strict`, Holgut prints the full report
+to stdout, lists affected versions on stderr and exits with code 1 if it finds:
+
+- a changed, orphaned, failed or unrecognized migration state;
+- a pending or rolled-back version below the latest applied version;
+- an unfinished batch or a completed checkpoint inconsistent with its direction;
+- a `NoTransaction` start without a terminal event. Check for a live runner
+  before attempting recovery.
+
+New pending versions and ordinary rollbacks above the current version are fine.
+A failed transactional Down does not invalidate an applied migration. The check
+uses one read-only snapshot, takes no migration lock and never runs migration SQL.
+Add `--verbose` to include the latest event in the output. The JSON schema stays
+at version 1. In Go, pass the complete result of `m.StatusVerbose(ctx)` to
+`holgut.CheckStatus(rows)` after checking the read error. Use `errors.Is` to
+identify individual causes such as `holgut.ErrChangedMigration`.
+
+This checks recorded history, not the live schema or whether all migrations
+have been deployed. On a fresh database, pending files alone pass. Use
+`preflight --strict` to also flag an existing schema without migration history.
 
 ## Migration Audit
 
@@ -687,7 +865,9 @@ ORDER BY event_id;
   Holgut does not execute the migration.
 - `succeeded` commits with the state change and, for transactional
   migrations, the migration itself. See the separate DDL guarantee above.
-- `failed` is recorded after rollback or a confirmed index failure.
+- `failed` is recorded after rollback, a confirmed index failure, or a
+  batch attempt that stopped short of completion. For an intentional pause
+  the code is `BATCH_PAUSED`; previously committed batches remain durable.
   For example, a failed down can leave a version applied. If the failure
   event cannot be written, Holgut returns both errors to the caller.
 - A start without a terminal event can mean a running migration, an
@@ -770,6 +950,7 @@ Holgut keeps migration execution deliberately conservative:
 
 - one global advisory lock per migration run;
 - atomic migration and history writes by default; explicit reconciliation for concurrent indexes;
+- bounded commits and resumable progress for explicit Batch files;
 - failed applications recorded without overwriting an applied version;
 - checksum comparison for applied migrations;
 - out-of-order and orphaned migration guards;

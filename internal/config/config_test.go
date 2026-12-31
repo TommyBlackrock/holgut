@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 func TestExpectedTarget(t *testing.T) {
@@ -272,6 +274,46 @@ func TestLoadUnknownYAMLField(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("Load() error = nil, want error")
+	}
+}
+
+func TestMigrationTimeouts(t *testing.T) {
+	path := writeConfig(t, "statement_timeout: $STATEMENT\nlock_timeout: $LOCK\n")
+	load := func(enabled bool, flags ...string) (Config, error) {
+		cfg, _, err := Load(LoadOptions{
+			Args:              append([]string{"--config", path}, flags...),
+			MigrationTimeouts: enabled,
+			LookupEnv:         mapLookup(map[string]string{"LOCK": "250ms", "LIMIT": "45s"}),
+		})
+		return cfg, err
+	}
+	if _, err := load(false); err != nil {
+		t.Fatalf("offline load requires deployment variables: %v", err)
+	}
+	if _, err := load(true); !errors.Is(err, domain.ErrInvalidMigrationTimeout) {
+		t.Fatalf("missing variable: %v", err)
+	}
+	cfg, err := load(true, "--statement-timeout", "$LIMIT")
+	if err != nil || cfg.StatementTimeout != 45*time.Second || cfg.LockTimeout != 250*time.Millisecond {
+		t.Fatalf("merged timeouts: %v, %v; err=%v", cfg.StatementTimeout, cfg.LockTimeout, err)
+	}
+	cfg, _, err = Load(LoadOptions{MigrationTimeouts: true, LookupEnv: emptyEnv})
+	if err != nil || cfg.StatementTimeout != 0 || cfg.LockTimeout != 0 {
+		t.Fatalf("unconfigured timeouts: %v, %v; err=%v", cfg.StatementTimeout, cfg.LockTimeout, err)
+	}
+}
+
+func TestInvalidMigrationTimeouts(t *testing.T) {
+	for _, value := range []string{"", "0s", "-1s", "999us", "1.5ms", "25h", "invalid"} {
+		t.Run(value, func(t *testing.T) {
+			path := writeConfig(t, "lock_timeout: '"+value+"'\n")
+			for _, args := range [][]string{{"--config", path}, {"--statement-timeout", value}} {
+				_, _, err := Load(LoadOptions{Args: args, MigrationTimeouts: true, LookupEnv: emptyEnv})
+				if !errors.Is(err, domain.ErrInvalidMigrationTimeout) {
+					t.Fatalf("args %q: %v", args, err)
+				}
+			}
+		})
 	}
 }
 

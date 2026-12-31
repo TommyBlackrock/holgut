@@ -77,6 +77,12 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 		if step.NoTransaction {
 			writeln(out, "  NoTransaction: concurrent index DDL commits separately from history")
 		}
+		if step.Batched {
+			writeln(out, "  Batch: data and cursor commit together per portion")
+		}
+		if len(step.RequiresBatch) > 0 {
+			writef(out, "  requires batch: %s\n", strings.Join(step.RequiresBatch, ", "))
+		}
 		for _, f := range step.Findings {
 			writef(out, "  %s:%d:%d: %s %s [%s]: %s\n",
 				f.Path, f.Line, f.Column, f.Severity, f.Code, f.Direction, f.Message)

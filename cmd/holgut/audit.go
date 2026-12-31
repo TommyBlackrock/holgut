@@ -34,6 +34,8 @@ func (a app) databaseError(operation string, err error) {
 	code := audit.ErrorCode(err)
 	message := operation
 	for _, known := range []error{
+		holgut.ErrBatchPaused, holgut.ErrBatchFailed, holgut.ErrBatchCancelled, holgut.ErrBatchRunning,
+		holgut.ErrBatchUnavailable, holgut.ErrBatchTarget, holgut.ErrBatchConflict,
 		holgut.ErrIndexInvalid, holgut.ErrIndexMismatch, holgut.ErrRecoveryRequired,
 		holgut.ErrOutcomeUnknown, holgut.ErrNotApplied, holgut.ErrRequiresNoTransaction,
 		holgut.ErrAdvisoryLockTimeout, holgut.ErrPreflight,
@@ -68,9 +70,9 @@ func (a app) databaseError(operation string, err error) {
 	writef(a.stderr, "%s: %s\n", message, code)
 }
 
-func (a app) runStatus(ctx context.Context, m migrator, verbose bool, format string) int {
+func (a app) runStatus(ctx context.Context, m migrator, verbose, strict bool, format string) int {
 	read := m.Status
-	if verbose {
+	if verbose || strict {
 		read = m.StatusVerbose
 	}
 	rows, err := read(ctx)
@@ -78,9 +80,16 @@ func (a app) runStatus(ctx context.Context, m migrator, verbose bool, format str
 		a.databaseError("status failed", err)
 		return exitError
 	}
+	var checkErr error
+	if strict {
+		checkErr = holgut.CheckStatus(rows)
+	}
 	// Older histories may contain arbitrary error messages. Never replay them.
 	for i := range rows {
 		rows[i].ErrorMessage = audit.SafeStoredCode(rows[i].ErrorMessage)
+		if !verbose {
+			rows[i].LatestEvent = nil
+		}
 	}
 	switch {
 	case format == "json":
@@ -94,23 +103,28 @@ func (a app) runStatus(ctx context.Context, m migrator, verbose bool, format str
 		writef(a.stderr, "print status: %v\n", err)
 		return exitError
 	}
+	if checkErr != nil {
+		writef(a.stderr, "strict status failed: %v\n", checkErr)
+		return exitError
+	}
 	return exitSuccess
 }
 
 func writeStatusJSON(w io.Writer, rows []holgut.StatusRow) error {
 	type row struct {
-		Version    string             `json:"version"`
-		Name       string             `json:"name"`
-		Status     holgut.Status      `json:"status"`
-		Checksum   string             `json:"checksum"`
-		UpdatedAt  *time.Time         `json:"updated_at"`
-		DurationMS int64              `json:"duration_ms"`
-		ErrorCode  string             `json:"error_code"`
-		Latest     *holgut.AuditEvent `json:"latest_event,omitempty"`
+		Batch      *holgut.BatchProgress `json:"batch,omitempty"`
+		Version    string                `json:"version"`
+		Name       string                `json:"name"`
+		Status     holgut.Status         `json:"status"`
+		Checksum   string                `json:"checksum"`
+		UpdatedAt  *time.Time            `json:"updated_at"`
+		DurationMS int64                 `json:"duration_ms"`
+		ErrorCode  string                `json:"error_code"`
+		Latest     *holgut.AuditEvent    `json:"latest_event,omitempty"`
 	}
 	result := make([]row, 0, len(rows))
 	for _, r := range rows {
-		record := row{Version: r.Version, Name: r.Name, Status: r.Status, Checksum: r.Checksum,
+		record := row{Batch: r.Batch, Version: r.Version, Name: r.Name, Status: r.Status, Checksum: r.Checksum,
 			DurationMS: r.DurationMS, ErrorCode: r.ErrorMessage, Latest: r.LatestEvent}
 		if !r.UpdatedAt.IsZero() {
 			at := r.UpdatedAt.UTC()
@@ -126,7 +140,7 @@ func writeStatusJSON(w io.Writer, rows []holgut.StatusRow) error {
 
 func writeVerboseStatus(w io.Writer, rows []holgut.StatusRow) error {
 	out := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(out, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tCHECKSUM\tLAST_EVENT_AT\tCOMMAND\tDIRECTION\tATTEMPT\tRESULT\tACTOR\tRUN_ID\tDURATION_MS\tERROR\tNO_TRANSACTION"); err != nil {
+	if _, err := fmt.Fprintln(out, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tCHECKSUM\tLAST_EVENT_AT\tCOMMAND\tDIRECTION\tATTEMPT\tRESULT\tACTOR\tRUN_ID\tDURATION_MS\tERROR\tNO_TRANSACTION\tBATCH"); err != nil {
 		return err
 	}
 	for _, r := range rows {
@@ -134,9 +148,9 @@ func writeVerboseStatus(w io.Writer, rows []holgut.StatusRow) error {
 		if e == nil {
 			e = &holgut.AuditEvent{DurationMS: r.DurationMS, ErrorCode: r.ErrorMessage}
 		}
-		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%s\t%t\n",
+		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%s\t%t\t%s\n",
 			r.Version, r.Name, r.Status, formatUTC(r.UpdatedAt), r.Checksum, formatUTC(e.Time),
-			e.Command, e.Direction, e.Attempt, e.Result, e.Actor, e.RunID, e.DurationMS, e.ErrorCode, e.NoTransaction); err != nil {
+			e.Command, e.Direction, e.Attempt, e.Result, e.Actor, e.RunID, e.DurationMS, e.ErrorCode, e.NoTransaction, batchLabel(r.Batch)); err != nil {
 			return err
 		}
 	}

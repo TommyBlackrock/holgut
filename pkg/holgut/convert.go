@@ -26,6 +26,7 @@ func publicMigrationSummaries(migrations []domain.Migration) []MigrationSummary 
 
 func publicMigrationSummary(migration domain.Migration) MigrationSummary {
 	return MigrationSummary{
+		Batched:       migration.Batch != nil,
 		NoTransaction: migration.ConcurrentIndex != nil,
 		Version:       migration.Version,
 		Name:          migration.Name,
@@ -39,6 +40,7 @@ func publicStatusRows(rows []domain.StatusRow) []StatusRow {
 
 	for _, row := range rows {
 		publicRows = append(publicRows, StatusRow{
+			Batch:        row.Batch,
 			Checksum:     row.Checksum,
 			LatestEvent:  row.LatestEvent,
 			Version:      row.Version,

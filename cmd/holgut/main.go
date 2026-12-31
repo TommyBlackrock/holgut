@@ -32,6 +32,8 @@ type migrator interface {
 	Up(context.Context) (holgut.Report, error)
 	Down(context.Context) (holgut.Report, error)
 	Redo(context.Context) (holgut.Report, error)
+	Resume(context.Context, string) (holgut.Report, error)
+	CancelBatch(context.Context, string) (holgut.Report, error)
 	Status(context.Context) ([]holgut.StatusRow, error)
 	StatusVerbose(context.Context) ([]holgut.StatusRow, error)
 	DBVersion(context.Context) (string, error)
@@ -93,7 +95,7 @@ func (a app) run(ctx context.Context, args []string) int {
 		return a.runCreate(commandArgs)
 	case "validate":
 		return a.runValidate(ctx, commandArgs)
-	case "plan", "preflight", "up", "down", "redo", "status", "dbversion":
+	case "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
 		writef(a.stderr, "unknown command %q\n", command)
@@ -156,13 +158,18 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	var labels audit.Metadata
 	var resumeID string
 	var resumeSet bool
+	var batch batchFlags
+	var commandFlags *flag.FlagSet
+	write := command == "up" || command == "down" || command == "redo" || command == "resume" || command == "cancel"
 	logFormat := "text"
 	format := "text"
 	cfg, rest, err := config.Load(config.LoadOptions{
-		Args:       args,
-		RequireDSN: true,
-		LookupEnv:  a.lookupEnv,
+		Args:              args,
+		RequireDSN:        true,
+		MigrationTimeouts: command == "up" || command == "down" || command == "redo",
+		LookupEnv:         a.lookupEnv,
 		RegisterFlags: func(flags *flag.FlagSet) {
+			commandFlags = flags
 			if command == "up" || command == "down" {
 				flags.Func("resume-run", "reconcile one interrupted NoTransaction step", func(id string) error {
 					if resumeSet || id == "" {
@@ -172,7 +179,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 					return nil
 				})
 			}
-			if command == "up" || command == "down" || command == "redo" {
+			if write {
+				batch.register(flags, command)
 				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
 				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
 				flags.StringVar(&labels.Environment, "environment", "", "deployment environment")
@@ -181,6 +189,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 			}
 			if command == "status" {
 				flags.BoolVar(&verbose, "verbose", false, "include latest audit events")
+				flags.BoolVar(&strict, "strict", false, "fail on inconsistent or incomplete migration history")
 				flags.StringVar(&format, "format", "text", "status output: text or json")
 			}
 			if command == "up" {
@@ -203,6 +212,18 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	preview := command == "plan" || command == "preflight" || dryRun
+	if write || command == "status" {
+		if err := validateGuardedFlags(commandFlags, args, command, preview || resumeSet); err != nil {
+			writef(a.stderr, "usage error: %v\n", err)
+			return exitUsage
+		}
+	}
+	if write {
+		if err := batch.validate(command); err != nil {
+			writef(a.stderr, "usage error: %v\n", err)
+			return exitUsage
+		}
+	}
 	for _, arg := range args {
 		name, _, _ := strings.Cut(arg, "=")
 		if (name == "--resume-run" || name == "-resume-run") && !resumeSet {
@@ -226,7 +247,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		writeln(a.stderr, "usage error: preview flags require up --dry-run")
 		return exitUsage
 	}
-	if preview && cfg.MigrationsDir == "" {
+	if (preview || command == "status" && strict) && cfg.MigrationsDir == "" {
 		writef(a.stderr, "usage error: %s requires a non-empty directory and --format text or json\n", command)
 		return exitUsage
 	}
@@ -243,11 +264,12 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitUsage
 	}
 
-	if !preview && (command == "up" || command == "down" || command == "redo") {
+	if !preview && write {
 		a.logger = newAuditLogger(a.stderr, logFormat)
 	}
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
 		ResumeRunID: resumeID,
+		Batch:       batch.options,
 		Actor:       labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
 		Logger:              a.logger,
 		ExpectedDatabase:    cfg.ExpectedDatabase,
@@ -255,6 +277,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		MigrationsDir:       cfg.MigrationsDir,
 		AllowNonUTF8:        !cfg.ValidateUTF8,
 		AdvisoryLockTimeout: cfg.AdvisoryLockTimeout,
+		StatementTimeout:    cfg.StatementTimeout,
+		LockTimeout:         cfg.LockTimeout,
 	})
 	if err != nil {
 		a.databaseError("open database", err)
@@ -266,7 +290,17 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	if preview {
 		code = a.runPlan(ctx, m, command, format, strict, cfg.SafetyExceptions)
 	} else if command == "status" {
-		code = a.runStatus(ctx, m, verbose, format)
+		code = a.runStatus(ctx, m, verbose, strict, format)
+	} else if command == "resume" {
+		report, err := m.Resume(ctx, batch.version)
+		code = a.printReport(command, report, err)
+	} else if command == "cancel" {
+		report, err := m.CancelBatch(ctx, batch.version)
+		if err == nil {
+			writef(a.stdout, "cancelled batch %s\n", batch.version)
+		} else {
+			code = a.printReport(command, report, err)
+		}
 	} else {
 		code = a.executeDatabaseCommand(ctx, command, m)
 	}
@@ -277,6 +311,27 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	return code
+}
+
+// Reject duplicate safeguards and flags swallowed as another option's value.
+func validateGuardedFlags(flags *flag.FlagSet, args []string, command string, previewOrIndex bool) error {
+	seen := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	for _, arg := range args {
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		guarded := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" || name == "lock-timeout"
+		if command == "status" {
+			guarded = name == "strict"
+		}
+		if !strings.HasPrefix(arg, "-") || !guarded {
+			continue
+		}
+		if !seen[name] || previewOrIndex {
+			return fmt.Errorf("unexpected or repeated --%s", name)
+		}
+		delete(seen, name)
+	}
+	return nil
 }
 
 // Inspect the original arguments as well: flag.Parse can consume --dry-run
@@ -360,7 +415,7 @@ func (a app) printStatus(rows []holgut.StatusRow) error {
 			"%s\t%s\t%s\t%s\t%d\t%s\n",
 			row.Version,
 			row.Name,
-			row.Status,
+			string(row.Status)+batchLabel(row.Batch),
 			formatUTC(row.UpdatedAt),
 			row.DurationMS,
 			row.ErrorMessage,
@@ -381,7 +436,9 @@ func (a app) printUsage() {
   holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
   holgut down [flags] [--resume-run <id>]
   holgut redo [flags]
-  holgut status [flags] [--verbose] [--format text|json]
+  holgut resume --version <version> [flags]
+  holgut cancel --version <version> [flags]
+  holgut status [flags] [--strict] [--verbose] [--format text|json]
   holgut dbversion [flags]
 
 Flags:
@@ -392,9 +449,21 @@ Flags:
   --dir <path>                    migrations directory, default ./migrations
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
-  --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
+  --advisory-lock-timeout <dur>   wait for a migration lock, default 30s
 
-Migration audit (up, down, redo):
+Transactional SQL and Go migrations (up, down, redo):
+  --statement-timeout <dur>       PostgreSQL time per statement, default inherited
+  --lock-timeout <dur>            PostgreSQL time per lock wait, default inherited
+
+Batch execution (up, down, redo, resume):
+  --batch-size <rows>             rows per transaction, default 1000 (max 100000)
+  --batch-limit <count>           pause after N batches per step, default unlimited
+  --batch-delay <dur>             delay between transactions, default 0
+  --batch-timeout <dur>           overall timeout per batch migration, default 1h
+  --batch-statement-timeout <dur> per-statement timeout, default 30s
+  --batch-lock-timeout <dur>      row/table lock timeout, default 3s
+
+Migration audit (up, down, redo, resume, cancel):
   --resume-run <id>               reconcile one interrupted index step without DDL (up/down)
   --log-format <text|json>        structured logs on stderr, default text
   --actor <name>                  deployment identity, defaults to database role
@@ -402,10 +471,11 @@ Migration audit (up, down, redo):
   --git-sha <sha>                 deployment revision
   --trace-id <id>                 trace correlation label
 
-Validation and planning:
+Validation, planning and status:
   --dry-run                       preview up without applying migrations
-  --format <text|json>            validation, plan or preflight output, default text
-  --strict                        fail on warnings as well as errors`)
+  --format <text|json>            output format, default text
+  --verbose                       include latest audit events in status
+  --strict                        fail on warnings, or on inconsistent/incomplete status`)
 }
 
 func writef(writer io.Writer, format string, args ...any) {

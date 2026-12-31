@@ -69,6 +69,7 @@ func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
 		}
 		sum := sha256.Sum256(file.data)
 		migrations = append(migrations, domain.Migration{
+			Batch: file.sections.Batch, RequiresBatch: file.sections.RequiresBatch,
 			Version:         file.version,
 			Name:            file.name,
 			Type:            domain.MigrationTypeSQL,
@@ -114,6 +115,7 @@ func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
 		return fmt.Errorf("read migrations dir: %w", err)
 	}
 	seen := make(map[string]string)
+	batches := make(map[string]bool)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -137,6 +139,14 @@ func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
 		}
 
 		file.read(entry.Type(), s.allowNonUTF8)
+		for _, v := range file.sections.RequiresBatch {
+			if !batches[v] {
+				file.problem(1, 1, "HG_BATCH_DEPENDENCY", "RequiresBatch must reference an earlier Batch version: "+v, sqlparser.ErrInvalidFormat)
+			}
+		}
+		if file.sections.Batch != nil {
+			batches[file.version] = true
+		}
 		if err := visit(file); err != nil {
 			return err
 		}

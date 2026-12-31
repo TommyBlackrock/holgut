@@ -24,6 +24,10 @@ func (*TargetError) Unwrap() error { return ErrPreflight }
 
 // History describes one consistent read of the target and its applied versions.
 type History struct {
+	HasBatches       bool
+	CanCreate        bool
+	BatchUnavailable bool
+	Checkpoints      map[string]domain.Checkpoint
 	Database         string
 	Schema           string
 	Role             string
@@ -71,6 +75,17 @@ func (e *Engine) Plan(ctx context.Context) (Plan, error) {
 	}
 
 	plan := Plan{History: history, Pending: pending}
+	if batchErr := checkBatches(migrations, history.Applied, history.Checkpoints, ""); batchErr != nil {
+		return Plan{}, batchErr
+	}
+	if !history.HasBatches && !history.CanCreate {
+		for _, m := range pending {
+			if m.Batch != nil {
+				plan.History.WriteIssues = append(plan.History.WriteIssues, "missing CREATE on schema for batch metadata")
+				break
+			}
+		}
+	}
 	if history.HasEvents && !history.HasEventMode && !history.CanUpgradeEvents {
 		for _, m := range pending {
 			if m.ConcurrentIndex != nil {

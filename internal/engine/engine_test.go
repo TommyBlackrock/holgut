@@ -634,6 +634,7 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
+	checkpoints        map[string]domain.Checkpoint
 	unfinished         *audit.Event
 	indexErr, checkErr error
 	events             []audit.Event
@@ -654,6 +655,11 @@ type fakeStore struct {
 	markFailedErr   error
 	markFailedCalls int
 }
+
+func (s *fakeStore) BatchCheckpoints(context.Context) (map[string]domain.Checkpoint, error) {
+	return s.checkpoints, nil
+}
+func (s *fakeStore) EnsureBatchTables(context.Context) error { return nil }
 
 func (s *fakeStore) UnfinishedIndex(context.Context) (*audit.Event, error) {
 	return s.unfinished, nil
@@ -775,14 +781,26 @@ func (s *fakeStore) MarkFailed(
 }
 
 type fakeTxStore struct {
-	eventErr error
-	events   []audit.Event
-	recorder *callRecorder
+	batchExec func(*domain.Checkpoint) error
+	batchSave func(domain.Checkpoint) error
+	eventErr  error
+	events    []audit.Event
+	recorder  *callRecorder
 
 	execErr                   error
 	execErrByVersion          map[string]error
 	execErrByVersionDirection map[string]error
 	markAppliedErr            error
+}
+
+func (s *fakeTxStore) StartBatch(context.Context, domain.Migration, *domain.Checkpoint, domain.BatchOptions) error {
+	return nil
+}
+func (s *fakeTxStore) ExecBatch(_ context.Context, _ domain.Migration, p *domain.Checkpoint, _ domain.BatchOptions) error {
+	return s.batchExec(p)
+}
+func (s *fakeTxStore) SaveBatch(_ context.Context, p domain.Checkpoint, _ string, _ domain.BatchOptions, _ audit.Metadata) error {
+	return s.batchSave(p)
 }
 
 func (s *fakeTxStore) AppendEvent(_ context.Context, event audit.Event) (audit.Event, error) {
@@ -795,6 +813,7 @@ func (s *fakeTxStore) ExecMigration(
 	ctx context.Context,
 	migration domain.Migration,
 	direction domain.Direction,
+	_ domain.MigrationTimeouts,
 ) error {
 	s.recorder.add("tx.exec:" + migration.Version + ":" + string(direction))
 
