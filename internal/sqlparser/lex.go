@@ -136,9 +136,8 @@ type statementTokens struct {
 // CASE expressions have their own END, which must not close the function.
 func (s *statementTokens) add(t Token) {
 	n := len(s.tokens)
-	// Large seed files may contain millions of VALUES. Only the command
-	// matters here; the lexer still tracks quotes and statement boundaries.
-	if n == 1 && (s.tokens[0].Text == "INSERT" || s.tokens[0].Text == "VALUES") {
+	// Retain INSERT INTO [schema.]table plus one lookahead, not the seed data.
+	if n > 0 && (s.tokens[0].Text == "VALUES" || n >= 6 && s.tokens[0].Text == "INSERT") {
 		return
 	}
 	switch {

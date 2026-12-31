@@ -658,6 +658,7 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
+	lookup             TableLookup
 	checkpoints        map[string]domain.Checkpoint
 	unfinished         *audit.Event
 	indexErr, checkErr error
@@ -719,9 +720,12 @@ func statusSummaries(rows []domain.StatusRow) []statusSummary {
 	return summaries
 }
 
-func (s *fakeStore) ReadHistory(context.Context) (History, error) {
+func (s *fakeStore) WithPreview(_ context.Context, read func(History, TableLookup) error) error {
 	s.recorder.add("store.read_history")
-	return s.history, s.appliedErr
+	if s.appliedErr != nil {
+		return s.appliedErr
+	}
+	return read(s.history, s.lookup)
 }
 
 func (s *fakeStore) Prepare(context.Context) (Writer, error) {

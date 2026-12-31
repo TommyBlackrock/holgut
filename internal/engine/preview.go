@@ -59,16 +59,39 @@ type Plan struct {
 	Pending        []domain.Migration
 }
 
+// TableLookup is valid only inside WithPreview.
+type TableLookup func([]domain.TableRef) (map[domain.TableRef]domain.TableStats, error)
+
 // Plan previews Up. The result is never cached or passed back to the executor.
 func (e *Engine) Plan(ctx context.Context) (Plan, error) {
-	migrations, err := e.source.All(ctx)
+	load := e.source.All
+	// SQL sources can collect statement metadata in the normal parse pass.
+	// Other sources need not implement static analysis (notably Go callbacks).
+	if src, ok := e.source.(interface {
+		AllForPlan(context.Context) ([]domain.Migration, error)
+	}); ok {
+		load = src.AllForPlan
+	}
+	migrations, err := load(ctx)
 	if err != nil {
 		return Plan{}, fmt.Errorf("load migrations: %w", err)
 	}
-	history, err := e.store.ReadHistory(ctx)
+	var plan Plan
+	var blocked error
+	err = e.store.WithPreview(ctx, func(history History, lookup TableLookup) error {
+		plan, blocked = buildPlan(migrations, history)
+		if plan.Pending == nil {
+			return nil
+		}
+		return assessPending(plan.Pending, lookup)
+	})
 	if err != nil {
 		return Plan{}, fmt.Errorf("read migration history: %w", err)
 	}
+	return plan, blocked
+}
+
+func buildPlan(migrations []domain.Migration, history History) (Plan, error) {
 	pending, err := checkedPlanUp(migrations, history.Records)
 	if err != nil && pending == nil {
 		return Plan{}, err

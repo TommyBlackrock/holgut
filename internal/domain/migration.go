@@ -35,6 +35,7 @@ type Migration struct {
 	// Safety checks apply only to planned directions, not to status or unrelated versions.
 	UpBlocked, DownBlocked error
 	UpFindings             []SafetyFinding
+	UpRisks                []OperationRisk
 	UpFunc                 MigrationFunc
 	DownFunc               MigrationFunc
 }

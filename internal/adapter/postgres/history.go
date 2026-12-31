@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
+	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/jackc/pgx/v5"
 )
@@ -21,23 +22,35 @@ func eventsTable(schema string) string {
 	return pgx.Identifier{schema, "holgut_migration_events"}.Sanitize()
 }
 
-func (s *Store) ReadHistory(ctx context.Context) (engine.History, error) {
-	return s.readSnapshot(ctx, func(tx *sql.Tx, h *engine.History) error {
-		var err error
-		h.Checkpoints, err = loadBatches(ctx, tx, *h)
-		if err != nil {
-			return err
-		}
-		h.Records, err = queryVersionRecords(ctx, tx, fmt.Sprintf(versionsSQL, historyTable(h.Schema)))
-		if err == nil && h.HasEventMode && h.ValidEvents && h.CanReadEvents {
-			var unfinished *audit.Event
-			unfinished, err = unfinishedIndex(ctx, tx, eventsTable(h.Schema))
-			if unfinished != nil {
-				return audit.ErrRecoveryRequired
+func (s *Store) WithPreview(ctx context.Context, read func(engine.History, engine.TableLookup) error) error {
+	_, err := s.readSnapshot(ctx, func(tx *sql.Tx, h *engine.History) error {
+		if h.HasHistory {
+			if err := readPlanHistory(ctx, tx, h); err != nil {
+				return err
 			}
 		}
-		return err
+		return read(*h, func(refs []domain.TableRef) (map[domain.TableRef]domain.TableStats, error) {
+			return readTableStats(ctx, tx, refs)
+		})
 	})
+	return err
+}
+
+func readPlanHistory(ctx context.Context, tx *sql.Tx, h *engine.History) error {
+	var err error
+	h.Checkpoints, err = loadBatches(ctx, tx, *h)
+	if err != nil {
+		return err
+	}
+	h.Records, err = queryVersionRecords(ctx, tx, fmt.Sprintf(versionsSQL, historyTable(h.Schema)))
+	if err == nil && h.HasEventMode && h.ValidEvents && h.CanReadEvents {
+		var unfinished *audit.Event
+		unfinished, err = unfinishedIndex(ctx, tx, eventsTable(h.Schema))
+		if unfinished != nil {
+			return audit.ErrRecoveryRequired
+		}
+	}
+	return err
 }
 
 // Read the target and its records on one connection, even when using a pool.
@@ -59,7 +72,7 @@ func (s *Store) readSnapshot(ctx context.Context, read func(*sql.Tx, *engine.His
 	if err == nil && history.HasBatches && !history.HasHistory {
 		return history, audit.ErrBatchUnavailable
 	}
-	if err != nil || !history.HasHistory {
+	if err != nil {
 		return history, err
 	}
 	if err := read(tx, &history); err != nil {

@@ -48,6 +48,37 @@ func runPreview(t *testing.T, m *fakeMigrator, args ...string) (int, string, str
 	return code, stdout.String(), stderr.String()
 }
 
+func TestRiskReportInAllPreviews(t *testing.T) {
+	plan := samplePlan()
+	size, rows := int64(32768), int64(0)
+	plan.Pending[0].RiskLevel = "critical"
+	plan.Pending[0].Findings = nil
+	r := holgut.OperationRisk{
+		Operation: "TRUNCATE", Line: 2, Level: "critical", Lock: "ACCESS EXCLUSIVE",
+		Rewrite: "not_expected", Statistics: "estimated", EstimatedBytes: &size,
+		EstimatedRows: &rows, Recommendation: "Review recovery.",
+	}
+	r.Schema, r.Table = "app", "items"
+	plan.Pending[0].Risks = []holgut.OperationRisk{r}
+	for _, args := range [][]string{{"plan", "--strict"}, {"up", "--dry-run", "--strict"}, {"preflight", "--strict"}} {
+		code, out, diag := runPreview(t, &fakeMigrator{plan: plan}, args...)
+		if code != exitSuccess || diag != "" {
+			t.Fatalf("%v: %d %q", args, code, diag)
+		}
+		for _, part := range []string{"risk: critical", `schema="app" table="items"`, "lock=ACCESS EXCLUSIVE", "estimated_bytes=32768 estimated_rows=0", "Review recovery."} {
+			if !strings.Contains(out, part) {
+				t.Errorf("%v: missing %q in %q", args, part, out)
+			}
+		}
+		code, out, diag = runPreview(t, &fakeMigrator{plan: plan}, append(args, "--format=json")...)
+		var decoded holgut.Plan
+		if code != exitSuccess || diag != "" || json.Unmarshal([]byte(out), &decoded) != nil || len(decoded.Pending) != 1 ||
+			decoded.Pending[0].RiskLevel != "critical" || len(decoded.Pending[0].Risks) != 1 || decoded.Pending[0].Risks[0].Table != "items" {
+			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+	}
+}
+
 func TestPlanAndDryRunAreEquivalent(t *testing.T) {
 	for _, format := range []string{"text", "json"} {
 		code, out, diag := runPreview(t, &fakeMigrator{plan: samplePlan()}, "plan", "--format", format)

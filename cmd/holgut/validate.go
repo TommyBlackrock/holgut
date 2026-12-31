@@ -26,7 +26,7 @@ func (a app) runValidate(ctx context.Context, args []string) int {
 		Args:      args,
 		LookupEnv: a.lookupEnv,
 		RegisterFlags: func(fs *flag.FlagSet) {
-			fs.StringVar(&format, "format", "text", "validation output: text or json")
+			fs.StringVar(&format, "format", "text", "validation output: text, json or sarif")
 			fs.BoolVar(&strict, "strict", false, "fail on warnings")
 		},
 	})
@@ -40,8 +40,8 @@ func (a app) runValidate(ctx context.Context, args []string) int {
 	case len(rest) != 0:
 		writeln(a.stderr, "usage error: validate does not accept positional arguments")
 		return exitUsage
-	case format != "text" && format != "json":
-		writeln(a.stderr, "usage error: --format must be text or json")
+	case format != "text" && format != "json" && format != "sarif":
+		writeln(a.stderr, "usage error: --format must be text, json or sarif")
 		return exitUsage
 	case cfg.MigrationsType != config.MigrationTypeSQL:
 		writeln(a.stderr, "usage error: validate supports only SQL migrations")
@@ -88,7 +88,10 @@ func acknowledged(exceptions []config.SafetyException, path, direction, code str
 }
 
 func writeValidation(w io.Writer, format string, report source.ValidationReport) error {
-	if format == "json" {
+	switch format {
+	case "sarif":
+		return writeSARIF(w, report)
+	case "json":
 		return json.NewEncoder(w).Encode(report)
 	}
 	for _, finding := range report.Findings {
