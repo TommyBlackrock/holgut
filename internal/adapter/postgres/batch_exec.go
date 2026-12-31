@@ -11,16 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (s *txStore) setBatchTimeouts(ctx context.Context, o domain.BatchOptions) error {
-	const timeouts = `SELECT pg_catalog.set_config('statement_timeout',$1,true),pg_catalog.set_config('lock_timeout',$2,true)`
-	if _, err := s.tx.ExecContext(ctx, timeouts, fmt.Sprintf("%dms", o.StatementTimeout.Milliseconds()), fmt.Sprintf("%dms", o.LockTimeout.Milliseconds())); err != nil {
-		return fmt.Errorf("set local batch timeouts: %w", err)
-	}
-	return nil
-}
-
 func (s *txStore) batchTarget(ctx context.Context, b *domain.Batch, p *domain.Checkpoint, o domain.BatchOptions) (string, string, error) {
-	if err := s.setBatchTimeouts(ctx, o); err != nil {
+	if err := s.setLocalTimeouts(ctx, o.StatementTimeout, o.LockTimeout); err != nil {
 		return "", "", err
 	}
 	table := pgx.Identifier{s.target.Schema, b.Table}.Sanitize()

@@ -50,7 +50,7 @@ type TxStore interface {
 	StartBatch(context.Context, domain.Migration, *domain.Checkpoint, domain.BatchOptions) error
 	ExecBatch(context.Context, domain.Migration, *domain.Checkpoint, domain.BatchOptions) error
 	SaveBatch(context.Context, domain.Checkpoint, string, domain.BatchOptions, audit.Metadata) error
-	ExecMigration(context.Context, domain.Migration, domain.Direction) error
+	ExecMigration(context.Context, domain.Migration, domain.Direction, domain.MigrationTimeouts) error
 	MarkApplied(context.Context, domain.Migration, time.Duration) error
 	MarkRolledBack(context.Context, domain.Migration, time.Duration) error
 }

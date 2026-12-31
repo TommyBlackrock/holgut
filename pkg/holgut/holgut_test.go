@@ -10,6 +10,22 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/adapter/postgres"
 )
 
+func TestMigrationTimeoutOptions(t *testing.T) {
+	for _, limit := range []time.Duration{-1, time.Microsecond, time.Millisecond + 1, 24*time.Hour + time.Millisecond} {
+		for _, opts := range []Options{{StatementTimeout: limit}, {LockTimeout: limit}} {
+			if _, err := New(new(sql.DB), opts); !errors.Is(err, ErrInvalidMigrationTimeout) {
+				t.Errorf("New with %s: %v", limit, err)
+			}
+			if _, err := OpenWithGoMigrations(t.Context(), "", opts, nil); !errors.Is(err, ErrInvalidMigrationTimeout) {
+				t.Errorf("OpenWithGoMigrations with %s: %v", limit, err)
+			}
+		}
+	}
+	if _, err := New(new(sql.DB), Options{StatementTimeout: 24 * time.Hour, LockTimeout: time.Millisecond}); err != nil {
+		t.Fatalf("valid bounds: %v", err)
+	}
+}
+
 func TestAdvisoryLockTimeoutOptions(t *testing.T) {
 	if got := (Options{}).withDefaults().AdvisoryLockTimeout; got != 30*time.Second {
 		t.Fatalf("default timeout = %s, want 30s", got)

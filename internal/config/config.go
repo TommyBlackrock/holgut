@@ -56,6 +56,8 @@ type Config struct {
 	MigrationsType      MigrationType
 	ConfigPath          string
 	AdvisoryLockTimeout time.Duration
+	StatementTimeout    time.Duration
+	LockTimeout         time.Duration
 	ValidateUTF8        bool
 	SafetyExceptions    []SafetyException
 }
@@ -72,7 +74,9 @@ type SafetyException struct {
 type LoadOptions struct {
 	Args       []string
 	RequireDSN bool
-	LookupEnv  func(string) (string, bool)
+	// MigrationTimeouts enables transaction settings for up, down and redo.
+	MigrationTimeouts bool
+	LookupEnv         func(string) (string, bool)
 	// RegisterFlags adds command-specific flags to the shared parser.
 	RegisterFlags func(*flag.FlagSet)
 }
@@ -85,6 +89,8 @@ type fileConfig struct {
 	MigrationsDir       *string           `yaml:"migrations_dir"`
 	MigrationsType      *string           `yaml:"migrations_type"`
 	AdvisoryLockTimeout *string           `yaml:"advisory_lock_timeout"`
+	StatementTimeout    *string           `yaml:"statement_timeout"`
+	LockTimeout         *string           `yaml:"lock_timeout"`
 	ValidateUTF8        *bool             `yaml:"validate_utf8"`
 }
 
@@ -96,6 +102,8 @@ type flagValues struct {
 	configPath          *string
 	migrationsType      *string
 	advisoryLockTimeout *string
+	statementTimeout    *string
+	lockTimeout         *string
 	validateUTF8        *bool
 	visited             map[string]struct{}
 }
@@ -157,6 +165,10 @@ func parseFlags(opts LoadOptions) (flagValues, []string, error) {
 	values.configPath = fs.String("config", "", "YAML config path")
 	values.migrationsType = fs.String("type", "", "migration type: sql or go")
 	values.advisoryLockTimeout = fs.String("advisory-lock-timeout", "", "advisory lock wait timeout")
+	if opts.MigrationTimeouts {
+		values.statementTimeout = fs.String("statement-timeout", "", "PostgreSQL statement timeout")
+		values.lockTimeout = fs.String("lock-timeout", "", "PostgreSQL lock wait timeout")
+	}
 	values.validateUTF8 = fs.Bool("validate-utf8", true, "validate SQL migration files as UTF-8")
 
 	if opts.RegisterFlags != nil {
@@ -236,6 +248,16 @@ func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, b
 	if fileCfg.ValidateUTF8 != nil {
 		cfg.ValidateUTF8 = *fileCfg.ValidateUTF8
 	}
+	if flags.statementTimeout != nil && !wasSet(flags.visited, "statement-timeout") && fileCfg.StatementTimeout != nil {
+		if err := setMigrationTimeout(&cfg.StatementTimeout, "statement_timeout", expand(*fileCfg.StatementTimeout, lookupEnv)); err != nil {
+			return err
+		}
+	}
+	if flags.lockTimeout != nil && !wasSet(flags.visited, "lock-timeout") && fileCfg.LockTimeout != nil {
+		if err := setMigrationTimeout(&cfg.LockTimeout, "lock_timeout", expand(*fileCfg.LockTimeout, lookupEnv)); err != nil {
+			return err
+		}
+	}
 	cfg.SafetyExceptions = fileCfg.SafetyExceptions
 
 	return nil
@@ -274,6 +296,16 @@ func applyFlagValues(cfg *Config, values flagValues, lookupEnv func(string) (str
 	if wasSet(values.visited, "validate-utf8") {
 		cfg.ValidateUTF8 = *values.validateUTF8
 	}
+	if wasSet(values.visited, "statement-timeout") {
+		if err := setMigrationTimeout(&cfg.StatementTimeout, "--statement-timeout", expand(*values.statementTimeout, lookupEnv)); err != nil {
+			return err
+		}
+	}
+	if wasSet(values.visited, "lock-timeout") {
+		if err := setMigrationTimeout(&cfg.LockTimeout, "--lock-timeout", expand(*values.lockTimeout, lookupEnv)); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -303,6 +335,16 @@ func validate(cfg Config, requireDSN bool) error {
 		}
 	}
 
+	return nil
+}
+
+func setMigrationTimeout(target *time.Duration, name, value string) error {
+	d, err := parseDuration(value)
+	if err != nil || domain.ValidateMigrationTimeout(d) != nil {
+		// time.ParseDuration includes its input, possibly expanded from a secret.
+		return fmt.Errorf("%s: %w", name, domain.ErrInvalidMigrationTimeout)
+	}
+	*target = d
 	return nil
 }
 

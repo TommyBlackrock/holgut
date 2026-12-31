@@ -159,13 +159,15 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	var resumeID string
 	var resumeSet bool
 	var batch batchFlags
+	var executionFlags *flag.FlagSet
 	write := command == "up" || command == "down" || command == "redo" || command == "resume" || command == "cancel"
 	logFormat := "text"
 	format := "text"
 	cfg, rest, err := config.Load(config.LoadOptions{
-		Args:       args,
-		RequireDSN: true,
-		LookupEnv:  a.lookupEnv,
+		Args:              args,
+		RequireDSN:        true,
+		MigrationTimeouts: command == "up" || command == "down" || command == "redo",
+		LookupEnv:         a.lookupEnv,
 		RegisterFlags: func(flags *flag.FlagSet) {
 			if command == "up" || command == "down" {
 				flags.Func("resume-run", "reconcile one interrupted NoTransaction step", func(id string) error {
@@ -177,6 +179,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 				})
 			}
 			if write {
+				executionFlags = flags
 				batch.register(flags, command)
 				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
 				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
@@ -209,7 +212,11 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 
 	preview := command == "plan" || command == "preflight" || dryRun
 	if write {
-		if err := batch.validate(command, args, preview || resumeSet); err != nil {
+		if err := validateExecutionFlags(executionFlags, args, preview || resumeSet); err != nil {
+			writef(a.stderr, "usage error: %v\n", err)
+			return exitUsage
+		}
+		if err := batch.validate(command); err != nil {
 			writef(a.stderr, "usage error: %v\n", err)
 			return exitUsage
 		}
@@ -267,6 +274,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		MigrationsDir:       cfg.MigrationsDir,
 		AllowNonUTF8:        !cfg.ValidateUTF8,
 		AdvisoryLockTimeout: cfg.AdvisoryLockTimeout,
+		StatementTimeout:    cfg.StatementTimeout,
+		LockTimeout:         cfg.LockTimeout,
 	})
 	if err != nil {
 		a.databaseError("open database", err)
@@ -299,6 +308,24 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	return code
+}
+
+// Reject duplicate limits and flags swallowed as another option's value.
+func validateExecutionFlags(flags *flag.FlagSet, args []string, previewOrIndex bool) error {
+	seen := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	for _, arg := range args {
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		limit := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" || name == "lock-timeout"
+		if !strings.HasPrefix(arg, "-") || !limit {
+			continue
+		}
+		if !seen[name] || previewOrIndex {
+			return fmt.Errorf("unexpected or repeated --%s", name)
+		}
+		delete(seen, name)
+	}
+	return nil
 }
 
 // Inspect the original arguments as well: flag.Parse can consume --dry-run
@@ -417,6 +444,10 @@ Flags:
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
   --advisory-lock-timeout <dur>   wait for a migration lock, default 30s
+
+Transactional SQL and Go migrations (up, down, redo):
+  --statement-timeout <dur>       PostgreSQL time per statement, default inherited
+  --lock-timeout <dur>            PostgreSQL time per lock wait, default inherited
 
 Batch execution (up, down, redo, resume):
   --batch-size <rows>             rows per transaction, default 1000 (max 100000)

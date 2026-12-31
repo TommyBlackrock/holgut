@@ -12,11 +12,9 @@ import (
 type batchFlags struct {
 	options holgut.BatchOptions
 	version string
-	flags   *flag.FlagSet
 }
 
 func (b *batchFlags) register(f *flag.FlagSet, command string) {
-	b.flags = f
 	if command == "resume" || command == "cancel" {
 		f.StringVar(&b.version, "version", "", "batch migration version")
 	}
@@ -33,24 +31,11 @@ func (b *batchFlags) register(f *flag.FlagSet, command string) {
 	f.DurationVar(&o.LockTimeout, "batch-lock-timeout", defaults.LockTimeout, "lock timeout")
 }
 
-func (b batchFlags) validate(command string, args []string, previewOrIndex bool) error {
+func (b batchFlags) validate(command string) error {
 	if command == "resume" || command == "cancel" {
 		if len(b.version) != 14 || strings.Trim(b.version, "0123456789") != "" {
 			return errors.New("expected --version with exactly 14 digits")
 		}
-	}
-	// Reject duplicate limits and flags swallowed as another option's value.
-	seen := make(map[string]bool)
-	b.flags.Visit(func(f *flag.Flag) { seen[f.Name] = true })
-	for _, arg := range args {
-		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if !strings.HasPrefix(arg, "-") || (!strings.HasPrefix(name, "batch-") && name != "version") {
-			continue
-		}
-		if !seen[name] || previewOrIndex {
-			return fmt.Errorf("unexpected or repeated --%s", name)
-		}
-		delete(seen, name)
 	}
 	if command == "cancel" {
 		return nil

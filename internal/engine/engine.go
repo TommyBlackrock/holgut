@@ -17,6 +17,7 @@ import (
 const lockReleaseTimeout = 5 * time.Second
 
 type Engine struct {
+	timeouts     domain.MigrationTimeouts
 	batch        domain.BatchOptions
 	batchVersion string
 	resumeRunID  string
@@ -25,6 +26,11 @@ type Engine struct {
 	source       Source
 	store        Store
 	locker       Locker
+}
+
+func (e Engine) WithMigrationTimeouts(timeouts domain.MigrationTimeouts) *Engine {
+	e.timeouts = timeouts
+	return &e
 }
 
 func (e Engine) WithBatch(o domain.BatchOptions) *Engine {
@@ -159,7 +165,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		resumed = &p
 	}
 	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command,
-		resume: unfinished, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
+		resume: unfinished, timeouts: e.timeouts, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
 	var current, prior string
 	for _, record := range applied {
 		if record.Version > current {

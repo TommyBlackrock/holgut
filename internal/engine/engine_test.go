@@ -813,6 +813,7 @@ func (s *fakeTxStore) ExecMigration(
 	ctx context.Context,
 	migration domain.Migration,
 	direction domain.Direction,
+	_ domain.MigrationTimeouts,
 ) error {
 	s.recorder.add("tx.exec:" + migration.Version + ":" + string(direction))
 

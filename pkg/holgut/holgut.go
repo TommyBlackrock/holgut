@@ -32,6 +32,7 @@ var (
 	ErrNilDB                      = errors.New("nil database")
 	ErrNilMigrator                = errors.New("nil migrator")
 	ErrInvalidAdvisoryLockTimeout = errors.New("advisory lock timeout must not be negative")
+	ErrInvalidMigrationTimeout    = domain.ErrInvalidMigrationTimeout
 	// ErrAdvisoryLockTimeout also matches context.DeadlineExceeded when returned by a migration.
 	ErrAdvisoryLockTimeout = postgres.ErrAdvisoryLockTimeout
 	// ErrTransactionControl identifies SQL that would override Holgut's transaction.
@@ -70,6 +71,28 @@ type Options struct {
 	// AdvisoryLockTimeout limits pool checkout and lock acquisition, not migration execution.
 	// Zero uses DefaultAdvisoryLockTimeout.
 	AdvisoryLockTimeout time.Duration
+	// StatementTimeout and LockTimeout apply inside ordinary SQL and Go
+	// transactions. Zero inherits the corresponding PostgreSQL setting.
+	// Nonzero limits must be whole milliseconds from 1ms to 24h.
+	StatementTimeout time.Duration
+	LockTimeout      time.Duration
+}
+
+func (o Options) validateTimeouts() error {
+	if o.AdvisoryLockTimeout < 0 {
+		return ErrInvalidAdvisoryLockTimeout
+	}
+	if o.StatementTimeout != 0 {
+		if err := domain.ValidateMigrationTimeout(o.StatementTimeout); err != nil {
+			return fmt.Errorf("statement timeout: %w", err)
+		}
+	}
+	if o.LockTimeout != 0 {
+		if err := domain.ValidateMigrationTimeout(o.LockTimeout); err != nil {
+			return fmt.Errorf("lock timeout: %w", err)
+		}
+	}
+	return nil
 }
 
 type Migrator struct {
@@ -111,8 +134,8 @@ func openWithSource(
 	if err := opts.Batch.Validate(); err != nil {
 		return nil, err
 	}
-	if opts.AdvisoryLockTimeout < 0 {
-		return nil, ErrInvalidAdvisoryLockTimeout
+	if err := opts.validateTimeouts(); err != nil {
+		return nil, err
 	}
 	db, err := postgres.Open(ctx, dsn)
 	if err != nil {
@@ -140,8 +163,8 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 	if db == nil {
 		return nil, ErrNilDB
 	}
-	if opts.AdvisoryLockTimeout < 0 {
-		return nil, ErrInvalidAdvisoryLockTimeout
+	if err := opts.validateTimeouts(); err != nil {
+		return nil, err
 	}
 
 	opts = opts.withDefaults()
@@ -156,9 +179,12 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 	store := postgres.NewStore(db, expected)
 	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout, expected)
 
-	return &Migrator{
-		engine: engine.New(migrationSource, store, locker).WithAudit(metadata, opts.Logger).WithResumeRun(opts.ResumeRunID).WithBatch(opts.Batch),
-	}, nil
+	e := engine.New(migrationSource, store, locker).
+		WithAudit(metadata, opts.Logger).
+		WithResumeRun(opts.ResumeRunID).
+		WithBatch(opts.Batch).
+		WithMigrationTimeouts(domain.MigrationTimeouts{Statement: opts.StatementTimeout, Lock: opts.LockTimeout})
+	return &Migrator{engine: e}, nil
 }
 
 func internalGoMigrations(migrations []GoMigration) []domain.GoMigration {

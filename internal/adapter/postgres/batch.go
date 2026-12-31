@@ -117,7 +117,7 @@ func loadBatches(ctx context.Context, db queryer, h engine.History) (result map[
 func (s *txStore) SaveBatch(ctx context.Context, p domain.Checkpoint, action string, opts domain.BatchOptions, meta audit.Metadata) error {
 	// Control-only transactions have not locked or updated the target table.
 	if action != "" && action != "start" && action != "complete" {
-		if err := s.setBatchTimeouts(ctx, opts); err != nil {
+		if err := s.setLocalTimeouts(ctx, opts.StatementTimeout, opts.LockTimeout); err != nil {
 			return err
 		}
 	}

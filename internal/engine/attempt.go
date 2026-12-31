@@ -12,6 +12,7 @@ import (
 )
 
 type attemptRun struct {
+	timeouts    domain.MigrationTimeouts
 	batch       domain.BatchOptions
 	checkpoints map[string]domain.Checkpoint
 	resumed     *domain.Checkpoint
@@ -98,7 +99,7 @@ func (r attemptRun) complete(ctx context.Context, m domain.Migration, direction 
 	var success audit.Event
 	err := r.writer.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if !start.NoTransaction {
-			if err := tx.ExecMigration(ctx, m, direction); err != nil {
+			if err := tx.ExecMigration(ctx, m, direction, r.timeouts); err != nil {
 				return err
 			}
 		}

@@ -19,6 +19,7 @@ Current scope:
 - Explicit Go migrations through the Go API.
 - `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `resume`, `cancel`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
+- Optional transaction-local PostgreSQL statement and lock timeouts.
 - Migration checksums.
 - Append-only migration attempt events and structured text or JSON logs.
 - Opt-in concurrent B-tree index migrations with catalog checks and explicit recovery.
@@ -649,6 +650,8 @@ dsn: $DB_DSN
 migrations_dir: ./migrations
 migrations_type: sql
 advisory_lock_timeout: 30s
+statement_timeout: 2m
+lock_timeout: 3s
 validate_utf8: true
 ```
 
@@ -731,6 +734,38 @@ and SIGTERM by canceling the operation and attempting to release the lock.
 Use a direct PostgreSQL connection or a session pool. PgBouncer transaction pooling
 does not support session-level advisory locks. All runners managing the same history
 must use the same lock ID. Do not release Holgut's lock from a migration.
+
+## Transactional Migration Timeouts
+
+For ordinary SQL and Go migrations, set a time limit per PostgreSQL
+statement and a separate limit per lock acquisition. For example:
+
+```bash
+holgut up --config ./holgut.yaml --statement-timeout 90s --lock-timeout 2s
+```
+
+| CLI flag | YAML key | Go option |
+| --- | --- | --- |
+| `--statement-timeout` | `statement_timeout` | `Options.StatementTimeout` |
+| `--lock-timeout` | `lock_timeout` | `Options.LockTimeout` |
+
+Flags override YAML independently. Use Go durations in whole milliseconds
+from `1ms` to `24h`. Omit a setting (zero in the Go API) to inherit the
+session's value. Explicit zero is rejected in YAML and on the CLI. Invalid
+Go options match `errors.Is(err, holgut.ErrInvalidMigrationTimeout)`.
+
+Holgut sets the limits locally inside each transaction for `up`, `down`
+and both halves of `redo`. They also cover the version and success event
+writes in that transaction. Commit or rollback restores the previous
+settings. Neither limit bounds an entire migration, time spent in Go code,
+waiting for Holgut's advisory lock, or operations outside that transaction.
+Use a shorter lock timeout than statement timeout to distinguish contention
+from long execution. The audit records the PostgreSQL SQLSTATE, such as
+`55P03` for a lock timeout or `57014` for a cancelled statement.
+
+Batch steps use their own `--batch-statement-timeout` and `--batch-lock-timeout`.
+Concurrent indexes run outside a transaction and retain the session's
+settings. The two flags above are not accepted for dry runs or recovery.
 
 ## Migration State
 

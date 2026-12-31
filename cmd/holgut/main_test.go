@@ -107,6 +107,9 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		if opts.AdvisoryLockTimeout != 750*time.Millisecond {
 			t.Fatalf("AdvisoryLockTimeout = %v, want 750ms", opts.AdvisoryLockTimeout)
 		}
+		if opts.StatementTimeout != 20*time.Second || opts.LockTimeout != 100*time.Millisecond {
+			t.Fatalf("transaction timeouts: %v, %v", opts.StatementTimeout, opts.LockTimeout)
+		}
 
 		return &fakeMigrator{
 			upReport: holgut.Report{
@@ -125,12 +128,37 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		"--expect-database", "db", "--expect-schema", "app",
 		"--validate-utf8=false",
 		"--advisory-lock-timeout", "750ms",
+		"--statement-timeout", "20s", "--lock-timeout=100ms",
 	})
 	if code != exitSuccess {
 		t.Fatalf("exit code = %d, want %d; stderr = %q", code, exitSuccess, stderr.String())
 	}
 	if stdout.String() != "applied 20260720000000 init_schema\n" {
 		t.Fatalf("stdout = %q", stdout.String())
+	}
+}
+
+func TestTransactionTimeoutUsage(t *testing.T) {
+	for _, args := range []string{
+		"up --lock-timeout 0s", "down --statement-timeout 1ns", "redo --statement-timeout -1s",
+		"up --dir --statement-timeout=10s", "up --lock-timeout=1s --lock-timeout=2s",
+		"up --dry-run --statement-timeout=10s", "down --resume-run id --lock-timeout 3s",
+		"status --lock-timeout 1s", "resume --version 20261231120000 --lock-timeout 1s",
+		"up --statement-timeout $SECRET",
+	} {
+		t.Run(args, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			app := newTestApp(&out, &stderr)
+			app.lookupEnv = func(key string) (string, bool) { return "private-value", key == "SECRET" }
+			app.open = func(context.Context, string, holgut.Options) (migrator, error) {
+				t.Fatal("opened a database for invalid timeout flags")
+				return nil, nil
+			}
+			code := app.run(t.Context(), strings.Fields(args+" --dsn test"))
+			if code != exitUsage || out.Len() != 0 || strings.Contains(stderr.String(), "private-value") {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
+			}
+		})
 	}
 }
 

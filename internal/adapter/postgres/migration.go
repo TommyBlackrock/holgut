@@ -4,15 +4,41 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
+
+// set_config(..., true) is transaction-local. Leave omitted limits alone:
+// setting a zero timeout would disable an existing role or session policy.
+func (s *txStore) setLocalTimeouts(ctx context.Context, statement, lock time.Duration) error {
+	if statement == 0 && lock == 0 {
+		return nil
+	}
+	const query = `SELECT
+		CASE WHEN $1::text IS NOT NULL THEN pg_catalog.set_config('statement_timeout', $1, true) END,
+		CASE WHEN $2::text IS NOT NULL THEN pg_catalog.set_config('lock_timeout', $2, true) END`
+	milliseconds := func(d time.Duration) any {
+		if d == 0 {
+			return nil
+		}
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if _, err := s.tx.ExecContext(ctx, query, milliseconds(statement), milliseconds(lock)); err != nil {
+		return fmt.Errorf("set local PostgreSQL timeouts: %w", err)
+	}
+	return nil
+}
 
 func (s *txStore) ExecMigration(
 	ctx context.Context,
 	migration domain.Migration,
 	direction domain.Direction,
+	timeouts domain.MigrationTimeouts,
 ) error {
+	if err := s.setLocalTimeouts(ctx, timeouts.Statement, timeouts.Lock); err != nil {
+		return err
+	}
 	switch migration.Type {
 	case domain.MigrationTypeSQL:
 		return s.execSQLMigration(ctx, migration, direction)
