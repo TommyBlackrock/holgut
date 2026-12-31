@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/config"
 	"github.com/TommyBlackrock/holgut/internal/generator"
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
@@ -26,10 +28,12 @@ const (
 
 type migrator interface {
 	Plan(context.Context) (holgut.Plan, error)
+	Preflight(context.Context) (holgut.Plan, error)
 	Up(context.Context) (holgut.Report, error)
 	Down(context.Context) (holgut.Report, error)
 	Redo(context.Context) (holgut.Report, error)
 	Status(context.Context) ([]holgut.StatusRow, error)
+	StatusVerbose(context.Context) ([]holgut.StatusRow, error)
 	DBVersion(context.Context) (string, error)
 	Close() error
 }
@@ -44,6 +48,7 @@ type app struct {
 	lookupEnv func(string) (string, bool)
 	open      openFunc
 	createSQL createSQLFunc
+	logger    *slog.Logger
 }
 
 func main() {
@@ -88,7 +93,7 @@ func (a app) run(ctx context.Context, args []string) int {
 		return a.runCreate(commandArgs)
 	case "validate":
 		return a.runValidate(ctx, commandArgs)
-	case "plan", "up", "down", "redo", "status", "dbversion":
+	case "plan", "preflight", "up", "down", "redo", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
 		writef(a.stderr, "unknown command %q\n", command)
@@ -147,17 +152,41 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitSuccess
 	}
 
-	var dryRun, strict bool
+	var dryRun, strict, verbose bool
+	var labels audit.Metadata
+	var resumeID string
+	var resumeSet bool
+	logFormat := "text"
 	format := "text"
 	cfg, rest, err := config.Load(config.LoadOptions{
 		Args:       args,
 		RequireDSN: true,
 		LookupEnv:  a.lookupEnv,
 		RegisterFlags: func(flags *flag.FlagSet) {
+			if command == "up" || command == "down" {
+				flags.Func("resume-run", "reconcile one interrupted NoTransaction step", func(id string) error {
+					if resumeSet || id == "" {
+						return errors.New("expected one non-empty run ID")
+					}
+					resumeID, resumeSet = id, true
+					return nil
+				})
+			}
+			if command == "up" || command == "down" || command == "redo" {
+				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
+				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
+				flags.StringVar(&labels.Environment, "environment", "", "deployment environment")
+				flags.StringVar(&labels.GitSHA, "git-sha", "", "deployment commit")
+				flags.StringVar(&labels.TraceID, "trace-id", "", "deployment trace ID")
+			}
+			if command == "status" {
+				flags.BoolVar(&verbose, "verbose", false, "include latest audit events")
+				flags.StringVar(&format, "format", "text", "status output: text or json")
+			}
 			if command == "up" {
 				flags.BoolVar(&dryRun, "dry-run", false, "preview migrations without applying them")
 			}
-			if command == "plan" || command == "up" {
+			if command == "plan" || command == "preflight" || command == "up" {
 				flags.StringVar(&format, "format", "text", "plan output: text or json")
 				flags.BoolVar(&strict, "strict", false, "fail on plan warnings")
 			}
@@ -173,13 +202,32 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitUsage
 	}
 
-	preview := command == "plan" || dryRun
+	preview := command == "plan" || command == "preflight" || dryRun
+	for _, arg := range args {
+		name, _, _ := strings.Cut(arg, "=")
+		if (name == "--resume-run" || name == "-resume-run") && !resumeSet {
+			writeln(a.stderr, "usage error: --resume-run must be a separate flag with a run ID")
+			return exitUsage
+		}
+	}
+	if resumeSet && preview {
+		writeln(a.stderr, "usage error: --resume-run cannot be combined with --dry-run")
+		return exitUsage
+	}
+	if logFormat != "text" && logFormat != "json" || format != "text" && format != "json" {
+		writeln(a.stderr, "usage error: expected format text or json")
+		return exitUsage
+	}
+	if err := labels.Validate(); err != nil {
+		writef(a.stderr, "usage error: %v\n", err)
+		return exitUsage
+	}
 	if command == "up" && !preview && hasPreviewFlag(args) {
 		writeln(a.stderr, "usage error: preview flags require up --dry-run")
 		return exitUsage
 	}
-	if preview && (format != "text" && format != "json" || cfg.MigrationsDir == "") {
-		writeln(a.stderr, "usage error: plan requires a non-empty directory and --format text or json")
+	if preview && cfg.MigrationsDir == "" {
+		writef(a.stderr, "usage error: %s requires a non-empty directory and --format text or json\n", command)
 		return exitUsage
 	}
 	if len(rest) != 0 {
@@ -195,25 +243,35 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitUsage
 	}
 
+	if !preview && (command == "up" || command == "down" || command == "redo") {
+		a.logger = newAuditLogger(a.stderr, logFormat)
+	}
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
+		ResumeRunID: resumeID,
+		Actor:       labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
+		Logger:              a.logger,
+		ExpectedDatabase:    cfg.ExpectedDatabase,
+		ExpectedSchema:      cfg.ExpectedSchema,
 		MigrationsDir:       cfg.MigrationsDir,
 		AllowNonUTF8:        !cfg.ValidateUTF8,
 		AdvisoryLockTimeout: cfg.AdvisoryLockTimeout,
 	})
 	if err != nil {
-		writef(a.stderr, "open database: %v\n", err)
+		a.databaseError("open database", err)
 
 		return exitError
 	}
 
 	var code int
 	if preview {
-		code = a.runPlan(ctx, m, format, strict, cfg.SafetyExceptions)
+		code = a.runPlan(ctx, m, command, format, strict, cfg.SafetyExceptions)
+	} else if command == "status" {
+		code = a.runStatus(ctx, m, verbose, format)
 	} else {
 		code = a.executeDatabaseCommand(ctx, command, m)
 	}
 	if err := m.Close(); err != nil {
-		writef(a.stderr, "close database: %v\n", err)
+		a.databaseError("close database", err)
 
 		return exitError
 	}
@@ -248,25 +306,10 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 		report, err := m.Redo(ctx)
 
 		return a.printReport("redo", report, err)
-	case "status":
-		rows, err := m.Status(ctx)
-		if err != nil {
-			writef(a.stderr, "status failed: %v\n", err)
-
-			return exitError
-		}
-
-		if err := a.printStatus(rows); err != nil {
-			writef(a.stderr, "print status: %v\n", err)
-
-			return exitError
-		}
-
-		return exitSuccess
 	case "dbversion":
 		version, err := m.DBVersion(ctx)
 		if err != nil {
-			writef(a.stderr, "dbversion failed: %v\n", err)
+			a.databaseError("dbversion failed", err)
 
 			return exitError
 		}
@@ -282,17 +325,19 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 }
 
 func (a app) printReport(command string, report holgut.Report, err error) int {
-	if err != nil {
-		writef(a.stderr, "%s failed: %v\n", command, err)
-
-		return exitError
+	for _, migration := range report.RolledBack {
+		writef(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
 	}
-
 	for _, migration := range report.Applied {
 		writef(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
 	}
-	for _, migration := range report.RolledBack {
-		writef(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
+	if err != nil {
+		if a.logger != nil && report.RunID != "" {
+			a.logger = a.logger.With("run_id", report.RunID)
+		}
+		a.databaseError(command+" failed", err)
+
+		return exitError
 	}
 
 	if len(report.Applied) == 0 && len(report.RolledBack) == 0 {
@@ -332,23 +377,34 @@ func (a app) printUsage() {
   holgut create [flags] <name>
   holgut validate [flags] [--format text|json] [--strict]
   holgut plan [flags] [--format text|json] [--strict]
-  holgut up [flags] [--dry-run [--format text|json] [--strict]]
-  holgut down [flags]
+  holgut preflight [flags] [--format text|json] [--strict]
+  holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
+  holgut down [flags] [--resume-run <id>]
   holgut redo [flags]
-  holgut status [flags]
+  holgut status [flags] [--verbose] [--format text|json]
   holgut dbversion [flags]
 
 Flags:
   --config <path>                 YAML config path
   --dsn <dsn>                     PostgreSQL DSN, required for DB commands
+  --expect-database <name>        require this exact database name
+  --expect-schema <name>          require this exact current schema
   --dir <path>                    migrations directory, default ./migrations
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
   --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
 
+Migration audit (up, down, redo):
+  --resume-run <id>               reconcile one interrupted index step without DDL (up/down)
+  --log-format <text|json>        structured logs on stderr, default text
+  --actor <name>                  deployment identity, defaults to database role
+  --environment <name>            public environment label
+  --git-sha <sha>                 deployment revision
+  --trace-id <id>                 trace correlation label
+
 Validation and planning:
   --dry-run                       preview up without applying migrations
-  --format <text|json>            validation or plan output, default text
+  --format <text|json>            validation, plan or preflight output, default text
   --strict                        fail on warnings as well as errors`)
 }
 

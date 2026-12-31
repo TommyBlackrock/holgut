@@ -81,13 +81,14 @@ func TestPostgresPlanReadOnly(t *testing.T) {
 		case strings.HasPrefix(query, "begin") && strings.Contains(query, "read only") && strings.Contains(query, "repeatable read"):
 		case strings.HasPrefix(query, "select pg_catalog.current_database()"):
 		case strings.HasPrefix(query, "select version, name, status, checksum"):
+		case strings.HasPrefix(query, "select run_id,command,migration_version"):
 		case query == "rollback":
 		default:
 			t.Errorf("unexpected statement in preview: %s", query)
 		}
 	}
-	if len(queries) != 7 {
-		t.Fatalf("expected two snapshots, two target reads and one history read: %v", queries)
+	if len(queries) != 8 {
+		t.Fatalf("expected two snapshots, two target reads, history and recovery check: %v", queries)
 	}
 
 	// New pending work is checked again, not cached from the previous plan.

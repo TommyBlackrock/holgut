@@ -9,6 +9,29 @@ import (
 	"time"
 )
 
+func TestExpectedTarget(t *testing.T) {
+	path := writeConfig(t, "dsn: local\nexpected_database: $DB_NAME\nexpected_schema: $SCHEMA\n")
+	load := func(online bool, flags ...string) (Config, error) {
+		cfg, _, err := Load(LoadOptions{
+			Args: append([]string{"--config", path}, flags...), RequireDSN: online,
+			LookupEnv: mapLookup(map[string]string{"DB_NAME": "Production"}),
+		})
+		return cfg, err
+	}
+	if _, err := load(false); err != nil {
+		t.Fatalf("offline validation required a deployment variable: %v", err)
+	}
+	for _, args := range [][]string{nil, {"--expect-schema="}, {"--expect-schema", "app", "--expect-database", "$MISSING"}} {
+		if _, err := load(true, args...); err == nil {
+			t.Errorf("accepted empty target with args %v", args)
+		}
+	}
+	cfg, err := load(true, "--expect-schema", "My Schema")
+	if err != nil || cfg.ExpectedDatabase != "Production" || cfg.ExpectedSchema != "My Schema" {
+		t.Fatalf("unexpected target %q.%q, %v", cfg.ExpectedDatabase, cfg.ExpectedSchema, err)
+	}
+}
+
 func TestLoadSafetyExceptions(t *testing.T) {
 	for _, entry := range []string{
 		"file: '*.sql', direction: down, code: HG001_DROP_TABLE, reason: example",

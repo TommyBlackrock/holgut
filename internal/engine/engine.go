@@ -2,23 +2,31 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sort"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 const lockReleaseTimeout = 5 * time.Second
 
 type Engine struct {
-	source Source
-	store  Store
-	locker Locker
+	resumeRunID string
+	metadata    audit.Metadata
+	logger      *slog.Logger
+	source      Source
+	store       Store
+	locker      Locker
 }
 
 type Report struct {
+	RunID      string
 	Planned    []domain.Migration
 	Applied    []domain.Migration
 	RolledBack []domain.Migration
@@ -32,27 +40,33 @@ func New(source Source, store Store, locker Locker) *Engine {
 	}
 }
 
+func (e Engine) WithAudit(metadata audit.Metadata, logger *slog.Logger) *Engine {
+	e.metadata, e.logger = metadata, logger
+	return &e
+}
+
+func (e Engine) WithResumeRun(id string) *Engine {
+	e.resumeRunID = id
+	return &e
+}
+
 func (e *Engine) Up(ctx context.Context) (Report, error) {
-	return e.runLocked(ctx, up)
+	return e.runLocked(ctx, "up")
 }
 
 func (e *Engine) Down(ctx context.Context) (Report, error) {
-	return e.runLocked(ctx, down)
+	return e.runLocked(ctx, "down")
 }
 
 func (e *Engine) Redo(ctx context.Context) (Report, error) {
-	return e.runLocked(ctx, redo)
+	return e.runLocked(ctx, "redo")
 }
 
-func (e *Engine) runLocked(
-	ctx context.Context,
-	run func(context.Context, Store, []domain.Migration, []domain.VersionRecord) (Report, error),
-) (report Report, err error) {
+func (e *Engine) runLocked(ctx context.Context, command string) (report Report, err error) {
 	migrations, err := e.source.All(ctx)
 	if err != nil {
 		return report, fmt.Errorf("load migrations: %w", err)
 	}
-
 	store, release, err := e.locker.Acquire(ctx)
 	if err != nil {
 		return report, fmt.Errorf("acquire migration lock: %w", err)
@@ -66,190 +80,137 @@ func (e *Engine) runLocked(
 		}
 	}()
 
-	if err := store.EnsureVersionTable(ctx); err != nil {
-		return report, fmt.Errorf("ensure version table: %w", err)
+	prepare := store.Prepare
+	if e.resumeRunID != "" {
+		prepare = store.PrepareResume
 	}
-
-	applied, err := store.AppliedVersions(ctx)
+	writer, err := prepare(ctx)
+	if err != nil {
+		return report, fmt.Errorf("prepare migration target: %w", err)
+	}
+	applied, err := writer.AppliedVersions(ctx)
 	if err != nil {
 		return report, fmt.Errorf("list applied migrations: %w", err)
 	}
 
-	return run(ctx, store, migrations, applied)
-}
+	unfinished, err := writer.UnfinishedIndex(ctx)
+	if err != nil {
+		return report, fmt.Errorf("check interrupted index operation: %w", err)
+	}
+	report.RunID = rand.Text()
+	if unfinished != nil || e.resumeRunID != "" {
+		if unfinished == nil || e.resumeRunID == "" || unfinished.RunID != e.resumeRunID || unfinished.Direction != command {
+			return Report{}, audit.ErrRecoveryRequired
+		}
+		report.RunID = unfinished.RunID
+	}
+	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command, resume: unfinished}
+	var current, prior string
+	for _, record := range applied {
+		if record.Version > current {
+			prior, current = current, record.Version
+		} else {
+			prior = max(prior, record.Version)
+		}
+	}
+	if command == "up" {
+		if unfinished != nil {
+			// Reconcile only this version. Later files may not be safe to run.
+			migrations = slices.DeleteFunc(slices.Clone(migrations), func(m domain.Migration) bool {
+				return m.Version > unfinished.Version
+			})
+		}
+		report.Planned, err = checkedPlanUp(migrations, applied)
+		if err != nil {
+			return report, err
+		}
+		if unfinished != nil && len(report.Planned) != 1 {
+			return report, audit.ErrRecoveryRequired
+		}
+		for _, migration := range report.Planned {
+			if err := run.step(ctx, migration, domain.DirectionUp, current, migration.Version); err != nil {
+				return report, err
+			}
+			report.Applied = append(report.Applied, migration)
+			current = migration.Version
+		}
+		return report, nil
+	}
 
-func up(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
-	pending, err := checkedPlanUp(migrations, applied)
-	report := Report{Planned: pending}
+	migration, err := planDown(migrations, applied)
+	if err != nil {
+		return report, fmt.Errorf("plan %s migration: %w", command, err)
+	}
+	report.Planned = []domain.Migration{migration}
+	// Check both halves of redo before rolling back a working version.
+	if command == "redo" {
+		err = errors.Join(migration.DownBlocked, migration.UpBlocked)
+	} else {
+		err = migration.DownBlocked
+	}
 	if err != nil {
 		return report, err
 	}
-
-	for _, migration := range pending {
-		startedAt := time.Now()
-
-		err := store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
-			if err := tx.ExecMigration(ctx, migration, domain.DirectionUp); err != nil {
-				return err
-			}
-
-			return tx.MarkApplied(ctx, migration, time.Since(startedAt))
-		})
-		if err != nil {
-			duration := time.Since(startedAt)
-
-			if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
-				return report, fmt.Errorf(
-					"migration %s failed: %w; additionally failed to mark migration failed: %w",
-					migration.Version,
-					err,
-					markErr,
-				)
-			}
-
-			return report, fmt.Errorf("migration %s failed: %w", migration.Version, err)
+	if err := run.step(ctx, migration, domain.DirectionDown, current, prior); err != nil {
+		return report, err
+	}
+	report.RolledBack = append(report.RolledBack, migration)
+	if command == "redo" {
+		if err := run.step(ctx, migration, domain.DirectionUp, prior, current); err != nil {
+			return report, err
 		}
-
 		report.Applied = append(report.Applied, migration)
 	}
-
-	return report, nil
-}
-
-func down(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
-	var report Report
-	migration, err := planDown(migrations, applied)
-	if err != nil {
-		return report, fmt.Errorf("plan down migration: %w", err)
-	}
-
-	report.Planned = []domain.Migration{migration}
-
-	if migration.DownBlocked != nil {
-		return report, migration.DownBlocked
-	}
-
-	startedAt := time.Now()
-
-	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if err := tx.ExecMigration(ctx, migration, domain.DirectionDown); err != nil {
-			return err
-		}
-
-		return tx.MarkRolledBack(ctx, migration, time.Since(startedAt))
-	})
-	if err != nil {
-		duration := time.Since(startedAt)
-
-		if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
-			return report, fmt.Errorf(
-				"rollback migration %s failed: %w; additionally failed to mark migration failed: %w",
-				migration.Version,
-				err,
-				markErr,
-			)
-		}
-
-		return report, fmt.Errorf("rollback migration %s failed: %w", migration.Version, err)
-	}
-
-	report.RolledBack = append(report.RolledBack, migration)
-
-	return report, nil
-}
-
-func redo(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
-	var report Report
-	migration, err := planDown(migrations, applied)
-	if err != nil {
-		return report, fmt.Errorf("plan redo migration: %w", err)
-	}
-
-	report.Planned = []domain.Migration{migration}
-
-	// Do not roll back a working version if its reapplication is blocked.
-	if err := errors.Join(migration.DownBlocked, migration.UpBlocked); err != nil {
-		return report, err
-	}
-
-	downStartedAt := time.Now()
-	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if err := tx.ExecMigration(ctx, migration, domain.DirectionDown); err != nil {
-			return err
-		}
-
-		return tx.MarkRolledBack(ctx, migration, time.Since(downStartedAt))
-	})
-	if err != nil {
-		duration := time.Since(downStartedAt)
-
-		if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
-			return report, fmt.Errorf(
-				"redo down migration %s failed: %w; additionally failed to mark migration failed: %w",
-				migration.Version,
-				err,
-				markErr,
-			)
-		}
-
-		return report, fmt.Errorf("redo down migration %s failed: %w", migration.Version, err)
-	}
-
-	report.RolledBack = append(report.RolledBack, migration)
-
-	upStartedAt := time.Now()
-
-	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if err := tx.ExecMigration(ctx, migration, domain.DirectionUp); err != nil {
-			return err
-		}
-
-		return tx.MarkApplied(ctx, migration, time.Since(upStartedAt))
-	})
-	if err != nil {
-		duration := time.Since(upStartedAt)
-
-		if markErr := store.MarkFailed(ctx, migration, err, duration); markErr != nil {
-			return report, fmt.Errorf(
-				"redo up migration %s failed: %w; additionally failed to mark migration failed: %w",
-				migration.Version,
-				err,
-				markErr,
-			)
-		}
-
-		return report, fmt.Errorf("redo up migration %s failed: %w", migration.Version, err)
-	}
-
-	report.Applied = append(report.Applied, migration)
-
 	return report, nil
 }
 
 func (e *Engine) Status(ctx context.Context) ([]domain.StatusRow, error) {
+	return e.status(ctx, false)
+}
+
+func (e *Engine) StatusVerbose(ctx context.Context) ([]domain.StatusRow, error) {
+	return e.status(ctx, true)
+}
+
+func (e *Engine) status(ctx context.Context, verbose bool) ([]domain.StatusRow, error) {
 	migrations, err := e.source.All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load migrations: %w", err)
 	}
 
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
-		return nil, fmt.Errorf("ensure version table: %w", err)
+	var records []domain.VersionRecord
+	var events map[string]audit.Event
+	if verbose {
+		records, events, err = e.store.StatusWithEvents(ctx)
+	} else {
+		records, err = e.store.AllVersions(ctx)
 	}
-
-	records, err := e.store.AllVersions(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list migration versions: %w", err)
 	}
 
-	return buildStatusRows(migrations, records), nil
-
+	rows := buildStatusRows(migrations, records)
+	if verbose {
+		// An interrupted first Up may not have a history row or even a local file.
+		for version, event := range events {
+			if !event.NoTransaction || event.Result != audit.Started {
+				continue
+			}
+			i := sort.Search(len(rows), func(i int) bool { return rows[i].Version >= version })
+			if i == len(rows) || rows[i].Version != version {
+				rows = slices.Insert(rows, i, domain.StatusRow{Version: version, Name: event.Name, Checksum: event.Checksum, Status: domain.StatusOrphaned})
+			}
+		}
+	}
+	for i := range rows {
+		if event, ok := events[rows[i].Version]; ok {
+			rows[i].LatestEvent = &event
+		}
+	}
+	return rows, nil
 }
 
 func (e *Engine) DBVersion(ctx context.Context) (string, error) {
-	if err := e.store.EnsureVersionTable(ctx); err != nil {
-		return "", fmt.Errorf("ensure version table: %w", err)
-	}
-
 	version, err := e.store.DBVersion(ctx)
 	if err != nil {
 		return "", fmt.Errorf("get db version: %w", err)
@@ -289,6 +250,7 @@ func buildStatusRows(
 
 		rows = append(rows, domain.StatusRow{
 			Version:      record.Version,
+			Checksum:     record.Checksum,
 			Name:         name,
 			Status:       status,
 			UpdatedAt:    record.UpdatedAt,
@@ -303,9 +265,10 @@ func buildStatusRows(
 		}
 
 		rows = append(rows, domain.StatusRow{
-			Version: migration.Version,
-			Name:    migration.Name,
-			Status:  domain.StatusPending,
+			Version:  migration.Version,
+			Checksum: migration.Checksum,
+			Name:     migration.Name,
+			Status:   domain.StatusPending,
 		})
 	}
 

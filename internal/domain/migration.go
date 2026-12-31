@@ -28,11 +28,21 @@ type Migration struct {
 	Checksum string
 	UpSQL    string
 	DownSQL  string
+	// Non-nil only for a verified NoTransaction CREATE/DROP INDEX pair.
+	ConcurrentIndex *Index
 	// Safety checks apply only to planned directions, not to status or unrelated versions.
 	UpBlocked, DownBlocked error
 	UpFindings             []SafetyFinding
 	UpFunc                 MigrationFunc
 	DownFunc               MigrationFunc
+}
+
+// Index describes the verifiable subset of PostgreSQL B-tree definitions.
+type Index struct {
+	Schema, Table, Name string
+	Unique              bool
+	IfNotExists         bool
+	Columns             []string
 }
 
 // SafetyFinding carries diagnostics without retaining the source SQL.

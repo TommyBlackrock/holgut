@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/adapter/postgres"
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -40,7 +41,7 @@ func TestPostgresUpResumesAtFailedVersion(t *testing.T) {
 			} else {
 				writeSQL(t, dir, b, create, "DROP TABLE items;")
 				// Reject only B's success record, after its DDL and DML have executed.
-				if _, err := m.DBVersion(ctx); err != nil {
+				if _, err := postgres.NewStore(db, postgres.Target{}).Prepare(ctx); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := db.ExecContext(ctx, `ALTER TABLE holgut_schema_migrations
@@ -149,6 +150,9 @@ func TestPostgresLostLockSessionStopsMigration(t *testing.T) {
 	assertLockAvailable(ctx, t, observer, key)
 	if tableExists(ctx, t, db, schema, goSmokeTable) || tableRowCount(ctx, t, db, schema, "holgut_schema_migrations") != 0 {
 		t.Fatal("lost session committed changes or wrote history from another connection")
+	}
+	if events := readAudit(t, db); len(events) != 1 || events[0].Result != "started" {
+		t.Fatalf("lost session should leave an unmatched start: %+v", events)
 	}
 	disconnect = false
 	retry, err := m.Up(ctx)

@@ -50,6 +50,8 @@ var (
 // Config is the fully merged Holgut CLI configuration.
 type Config struct {
 	DSN                 string
+	ExpectedDatabase    string
+	ExpectedSchema      string
 	MigrationsDir       string
 	MigrationsType      MigrationType
 	ConfigPath          string
@@ -76,6 +78,8 @@ type LoadOptions struct {
 }
 
 type fileConfig struct {
+	ExpectedDatabase    *string           `yaml:"expected_database"`
+	ExpectedSchema      *string           `yaml:"expected_schema"`
 	SafetyExceptions    []SafetyException `yaml:"safety_exceptions"`
 	DSN                 *string           `yaml:"dsn"`
 	MigrationsDir       *string           `yaml:"migrations_dir"`
@@ -85,6 +89,8 @@ type fileConfig struct {
 }
 
 type flagValues struct {
+	expectedDatabase    *string
+	expectedSchema      *string
 	dsn                 *string
 	migrationsDir       *string
 	configPath          *string
@@ -109,7 +115,7 @@ func Load(opts LoadOptions) (Config, []string, error) {
 	cfg := defaultConfig()
 	cfg.ConfigPath = configPath(values, lookupEnv)
 	if cfg.ConfigPath != "" {
-		if err := applyFileConfig(&cfg, cfg.ConfigPath, lookupEnv); err != nil {
+		if err := applyFileConfig(&cfg, cfg.ConfigPath, lookupEnv, values); err != nil {
 			return Config{}, nil, err
 		}
 	}
@@ -143,6 +149,10 @@ func parseFlags(opts LoadOptions) (flagValues, []string, error) {
 	fs.SetOutput(io.Discard)
 
 	values.dsn = fs.String("dsn", "", "database connection string")
+	if opts.RequireDSN {
+		values.expectedDatabase = fs.String("expect-database", "", "required database name")
+		values.expectedSchema = fs.String("expect-schema", "", "required current schema")
+	}
 	values.migrationsDir = fs.String("dir", "", "migrations directory")
 	values.configPath = fs.String("config", "", "YAML config path")
 	values.migrationsType = fs.String("type", "", "migration type: sql or go")
@@ -176,7 +186,7 @@ func configPath(values flagValues, lookupEnv func(string) (string, bool)) string
 	return expand(strings.TrimSpace(value), lookupEnv)
 }
 
-func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, bool)) error {
+func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, bool), flags flagValues) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read config %q: %w", path, err)
@@ -195,6 +205,19 @@ func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, b
 
 	if fileCfg.DSN != nil {
 		cfg.DSN = expand(strings.TrimSpace(*fileCfg.DSN), lookupEnv)
+	}
+	// Resolve only the winning value. Offline validation does not need the deployment environment.
+	if flags.expectedDatabase != nil && fileCfg.ExpectedDatabase != nil && !wasSet(flags.visited, "expect-database") {
+		cfg.ExpectedDatabase = expand(*fileCfg.ExpectedDatabase, lookupEnv)
+		if strings.TrimSpace(cfg.ExpectedDatabase) == "" {
+			return errors.New("expected_database must not be empty")
+		}
+	}
+	if flags.expectedSchema != nil && fileCfg.ExpectedSchema != nil && !wasSet(flags.visited, "expect-schema") {
+		cfg.ExpectedSchema = expand(*fileCfg.ExpectedSchema, lookupEnv)
+		if strings.TrimSpace(cfg.ExpectedSchema) == "" {
+			return errors.New("expected_schema must not be empty")
+		}
 	}
 	if fileCfg.MigrationsDir != nil {
 		cfg.MigrationsDir = expand(strings.TrimSpace(*fileCfg.MigrationsDir), lookupEnv)
@@ -219,6 +242,18 @@ func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, b
 }
 
 func applyFlagValues(cfg *Config, values flagValues, lookupEnv func(string) (string, bool)) error {
+	if wasSet(values.visited, "expect-database") {
+		cfg.ExpectedDatabase = expand(*values.expectedDatabase, lookupEnv)
+		if strings.TrimSpace(cfg.ExpectedDatabase) == "" {
+			return errors.New("--expect-database must not be empty")
+		}
+	}
+	if wasSet(values.visited, "expect-schema") {
+		cfg.ExpectedSchema = expand(*values.expectedSchema, lookupEnv)
+		if strings.TrimSpace(cfg.ExpectedSchema) == "" {
+			return errors.New("--expect-schema must not be empty")
+		}
+	}
 	if wasSet(values.visited, "dsn") {
 		cfg.DSN = expand(strings.TrimSpace(*values.dsn), lookupEnv)
 	}

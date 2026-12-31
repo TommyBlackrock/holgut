@@ -2,6 +2,8 @@ package domain
 
 import (
 	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/audit"
 )
 
 type Status string
@@ -27,6 +29,8 @@ type VersionRecord struct {
 }
 
 type StatusRow struct {
+	Checksum     string
+	LatestEvent  *audit.Event
 	Version      string
 	Name         string
 	Status       Status

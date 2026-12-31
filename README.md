@@ -17,9 +17,11 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `create`, `validate`, `plan`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
+- `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Migration checksums.
+- Append-only migration attempt events and structured text or JSON logs.
+- Opt-in concurrent B-tree index migrations with catalog checks and explicit recovery.
 - UTF-8 validation for SQL migration files, enabled by default.
 - UTC timestamps in public status output.
 
@@ -253,6 +255,59 @@ Check the error before using the result. A plan is a snapshot, not a rehearsal:
 it cannot prove SQL validity, write permissions or execution time. A later
 `up` rebuilds the plan against the current history under the advisory lock.
 
+## PostgreSQL Preflight
+
+Use `plan` to review pending work with a read-only account. Run `preflight` with
+the deployment role to check whether it can also maintain migration history.
+Both commands use a read-only snapshot. Neither executes migrations, takes
+the migration advisory lock, or creates the history table.
+
+```bash
+holgut preflight --config ./holgut.yaml --format json --strict
+holgut up --config ./holgut.yaml
+```
+
+To guard against connecting to the wrong target, set these optional fields
+in the same configuration file for both commands:
+
+```yaml
+expected_database: app
+expected_schema: public
+```
+
+The equivalent flags are `--expect-database app --expect-schema public`.
+These assertions compare exact names on every database command. They do not
+change the database or set `search_path`. An explicitly empty name or an
+environment variable that expands to an empty name is a configuration error.
+Without assertions, Holgut uses the current database and first usable schema.
+
+| Target | Required access for Holgut |
+| --- | --- |
+| Missing history or audit table | `USAGE` and `CREATE` on the schema to initialize the missing tables |
+| Existing history | Schema `USAGE` and `SELECT`, `INSERT`, `UPDATE` on `holgut_schema_migrations` |
+| Existing audit table | `SELECT` and `INSERT` on `holgut_migration_events`; no update or delete grant needed |
+| Read-only commands | Schema `USAGE` and permission to read existing history; `status --verbose` also reads existing audit events |
+
+Preflight checks the session's default read-only mode, recovery state, history
+column types and nullability, and a usable unique key on `version`. An unusable
+schema, active row-level security on history, or unreadable history stops the
+check. Existing objects without history produce a warning, not an automatic
+baseline. Use `--strict` to fail on warnings.
+
+When history can be read, the report includes the plan, effective role and
+any write issues (`preflight.role` and `preflight.write_issues` in JSON).
+Write issues return exit code 1 even without `--strict`. If no reliable plan
+can be built, the command writes a diagnostic to stderr instead.
+In Go, use `migrator.Preflight(ctx)` and check the returned error. Target
+checks expose `holgut.ErrPreflight` via `errors.Is`; database errors retain
+their underlying cause. Use `holgut.Options.ExpectedDatabase` and
+`holgut.Options.ExpectedSchema` for the same assertions.
+
+`up`, `down`, and `redo` recheck the target on the lock-owning session and
+qualify history writes with the resolved schema. Preflight does not guarantee
+permissions on application objects or predict the effects of custom triggers,
+constraints, or migration SQL. Do not persist session changes across migrations.
+
 ## SQL Safety Rules
 
 `validate` checks both directions. Each SQL finding includes the file, line,
@@ -274,6 +329,7 @@ migrations/20260701153000_init_schema.sql:8:1: warn HG001_DROP_TABLE [down]: DRO
 | `HG008_NOT_NULL` | Adding a non-null column or setting `NOT NULL` |
 | `HG009_EXCLUSIVE_LOCK` | An explicit `LOCK` using the default or `ACCESS EXCLUSIVE` mode |
 | `HG010_TRANSACTION_CONTROL` | Taking over Holgut's transaction (error) |
+| `HG011_REQUIRES_NO_TRANSACTION` | Concurrent index DDL without the file directive (error) |
 
 **Warnings** are advisory. Use `validate --strict` in CI to fail on them.
 To acknowledge an intentional warning, specify the exact file name, direction,
@@ -299,8 +355,105 @@ matching `errors.Is(err, holgut.ErrTransactionControl)`.
 These are static checks, not a PostgreSQL syntax checker or a sandbox. They
 do not inspect dynamic SQL or quoted function bodies, determine whether a
 `WHERE` is selective, predict lock duration, or compare files with database
-history. Holgut never rewrites SQL. A concurrent index build still requires
-execution outside the migration transaction, which Holgut does not yet support.
+history. Holgut never rewrites SQL.
+
+## Concurrent Index Migrations
+
+Ordinary SQL files and Go callbacks remain transactional. For a concurrent
+index, put the following in its own versioned SQL file. Place the directive
+once, before `Up`. Each section must contain exactly one statement.
+
+```sql
+-- +holgut NoTransaction
+-- +holgut Up
+CREATE INDEX CONCURRENTLY users_email_idx ON users (email);
+
+-- +holgut Down
+DROP INDEX CONCURRENTLY users_email_idx;
+```
+
+The supported pair is a named `CREATE [UNIQUE] INDEX CONCURRENTLY` on one
+or more plain columns of a regular table, with optional `USING btree`, and
+a matching `DROP INDEX CONCURRENTLY`. Use the same schema qualification
+for the table and the drop target, or omit it on both. The schema must
+match the history schema. Use ASCII identifiers or double-quoted, single-line
+names up to 63 bytes. The index name in CREATE is not schema-qualified.
+Expressions, predicates, custom sort options, other access methods, arbitrary
+non-transactional SQL and Go callbacks are not supported in this mode.
+
+`validate` checks the pair offline. `plan`, `preflight` and `up --dry-run`
+mark these steps as `NoTransaction` (`no_transaction: true` in JSON).
+The Go API exposes `PlanStep.NoTransaction` and `MigrationSummary.NoTransaction`.
+Catalog checks run at execution time because a previous step can create
+the table. Use one session-level lock ID for all runners and coordinate
+external DDL separately: the advisory lock does not block unrelated clients.
+
+**Ownership matters.** With `IF NOT EXISTS`, an existing valid, matching
+index is accepted and a later Down can remove it. Without that clause,
+an existing index is rejected. A missing index before a normal Down is
+treated as drift even with `IF EXISTS`. An invalid, shadowed or mismatched
+index is never automatically dropped or rebuilt.
+
+### Recovering an interrupted attempt
+
+Holgut persists `started` before running DDL on the locked connection.
+It checks the catalog, executes the original SQL outside a transaction,
+then checks the result. Only the version change and `succeeded` event
+commit together. **DDL cannot roll back with the history write.** An
+interrupted operation may have changed the schema even if the reported
+version did not advance.
+
+1. Stop competing deployments. Run `holgut status --verbose --format=json`
+   against the intended target and inspect the last event, direction,
+   checksum and run ID. Check the actual index, for example:
+
+   ```sql
+   SELECT i.indisvalid, i.indisready, i.indislive,
+          pg_catalog.pg_get_indexdef(i.indexrelid)
+   FROM pg_catalog.pg_index i
+   WHERE i.indexrelid = pg_catalog.to_regclass('public.users_email_idx');
+   ```
+
+2. Compare schema, table, uniqueness and ordered columns with the original
+   file. For `INDEX_INVALID` or `INDEX_MISMATCH`, investigate the failure
+   and have the owner repair the object or restore the expected state.
+   Never assume a name match or successful `IF NOT EXISTS` proves validity.
+   See [PostgreSQL concurrent index builds](https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY).
+3. For a terminal `failed` event, review the cause and retry the intended
+   operation after repair. For an unmatched `started` event, first confirm
+   the original process is no longer running. Normal writes are blocked.
+   Use **only the interrupted direction**, including for a partial redo:
+
+   ```bash
+   holgut up --config holgut.yaml --resume-run "$RUN_ID"
+   # For an interrupted Down, use down instead of up.
+   ```
+
+4. Resume checks the run, direction, current version, original file and
+   database objects under the lock. It runs no migration SQL and does not
+   advance to a later step. A proven postcondition completes the original
+   attempt. A proven precondition closes it as failed (`NOT_APPLIED`, exit 1);
+   review before a fresh run. An unverifiable result remains open. Check
+   `status --verbose` again before continuing.
+
+In Go, use a dedicated migrator with `Options.ResumeRunID` and call
+`Up` or `Down`. Use `errors.Is` with `holgut.ErrOutcomeUnknown`,
+`ErrRecoveryRequired`, `ErrNotApplied`, `ErrIndexInvalid` and
+`ErrIndexMismatch`. `ErrRequiresNoTransaction` indicates a missing directive.
+
+**Upgrading from A5:** existing transactional migrations need no new
+privileges. The first concurrent index attempt upgrades the events table
+under the lock. For restricted roles, run the following once as the owner
+in the target schema before deploying. Keep all runners on the new version.
+
+```sql
+BEGIN;
+ALTER TABLE holgut_migration_events
+    ADD COLUMN no_transaction boolean NOT NULL DEFAULT false;
+CREATE INDEX holgut_events_non_tx ON holgut_migration_events (event_id DESC)
+    WHERE no_transaction;
+COMMIT;
+```
 
 ## Go Migrations
 
@@ -405,10 +558,11 @@ Environment variables in string fields are expanded with `$VAR` syntax.
 holgut create [flags] <name>
 holgut validate [flags] [--format text|json] [--strict]
 holgut plan [flags] [--format text|json] [--strict]
-holgut up [flags] [--dry-run [--format text|json] [--strict]]
-holgut down [flags]
+holgut preflight [flags] [--format text|json] [--strict]
+holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
+holgut down [flags] [--resume-run <id>]
 holgut redo [flags]
-holgut status [flags]
+holgut status [flags] [--verbose] [--format text|json]
 holgut dbversion [flags]
 ```
 
@@ -417,6 +571,8 @@ Common flags:
 ```text
 --config <path>                 YAML config path
 --dsn <dsn>                     PostgreSQL DSN, required for DB commands
+--expect-database <name>        require this exact database name
+--expect-schema <name>          require this exact current schema
 --dir <path>                    migrations directory, default ./migrations
 --type <sql|go>                 migration type, default sql
 --validate-utf8=<true|false>    validate SQL migration files as UTF-8
@@ -427,12 +583,15 @@ Exit codes:
 
 ```text
 0   success
-1   execution, validation or planning error, or a warning in strict mode
+1   execution, validation, planning or preflight error, or a warning in strict mode
 2   usage or configuration error
 ```
 
 `dbversion` intentionally prints only the version string, followed by a newline. This makes it
 suitable for shell scripts.
+
+`status` and `dbversion` do not create history. When it is absent, local
+migrations are pending and the current version is empty.
 
 ## Advisory Lock Timeout
 
@@ -474,7 +633,7 @@ The state table tracks:
 - apply timestamp;
 - update timestamp;
 - duration;
-- last error message.
+- last error code for new failures (older rows may contain error messages).
 
 The `status` command merges filesystem migrations and database records. It can report pending,
 applied, failed, rolled back, changed, and orphaned migrations.
@@ -485,6 +644,71 @@ The same rule applies to the first step of `redo`. If the rollback succeeds but 
 the migration fails and rolls back, the migration is marked failed and can be retried with `up`.
 
 All public status timestamps are formatted in UTC.
+
+## Migration Audit
+
+`holgut_schema_migrations` stores the current state. Holgut only appends to
+`holgut_migration_events`, in the same schema. Each actual attempt to run an
+SQL or Go migration gets a start event and, when the outcome is known and
+the session is available, a terminal event. A no-op, a rejected plan and
+read-only commands do not record attempts.
+
+```bash
+holgut up --config holgut.yaml --log-format=json --actor release-ci --environment staging
+holgut status --config holgut.yaml --verbose
+holgut status --config holgut.yaml --verbose --format=json
+```
+
+The CLI writes structured attempt logs to stderr (text by default); stdout
+reports committed steps in execution order, including partial progress on
+failure. `up`, `down` and `redo` accept `--actor`, `--environment`, `--trace-id`
+and `--git-sha`. Labels are public identifiers, not authenticated identities.
+They accept 1-128 ASCII letters, digits or `_.@+-`; the Git revision accepts
+7-64 hexadecimal characters and defaults to the Holgut build revision when
+available. The actor defaults to the PostgreSQL role, which is also recorded
+separately. The host is the server address or `local` for Unix sockets.
+Use non-sensitive labels and migration names. Holgut logs neither the DSN
+nor SQL bodies, arguments or raw callback errors. New failure records store
+a SQLSTATE or a safe category. Treat errors returned by the Go API as private.
+
+Each command has one `run_id`. Attempts are numbered per version and direction
+across runs. A successful `redo` records two pairs: down, then up. Inspect all
+events for a run in the target schema using a bound parameter:
+
+```sql
+SELECT event_id, occurred_at, migration_version, direction, attempt, result,
+       version_before, version_after, duration_ms, error_code
+FROM holgut_migration_events
+WHERE run_id = $1
+ORDER BY event_id;
+```
+
+- `started` commits before the migration begins. If it cannot be written,
+  Holgut does not execute the migration.
+- `succeeded` commits with the state change and, for transactional
+  migrations, the migration itself. See the separate DDL guarantee above.
+- `failed` is recorded after rollback or a confirmed index failure.
+  For example, a failed down can leave a version applied. If the failure
+  event cannot be written, Holgut returns both errors to the caller.
+- A start without a terminal event can mean a running migration, an
+  interruption or failed audit delivery. If commit acknowledgement is lost,
+  Holgut does not assume rollback. Check the run, version history and actual
+  database objects before retrying. Do not treat an unmatched start as failure.
+
+Verbose status reads the last event per version in the same snapshot as the
+current state. JSON status uses `schema_version: 1`; `latest_event` is omitted
+without `--verbose` or when there is no matching event. In Go, use
+`Migrator.StatusVerbose(ctx)`, `StatusRow.LatestEvent` and `Report.RunID`.
+`Options.Logger` accepts a `*slog.Logger`; nil disables library logging, not
+database events. Check `errors.Is(err, holgut.ErrOutcomeUnknown)` before retrying.
+
+**Upgrading:** run `preflight` first. The next write command creates missing
+tables under the advisory lock, without backfilling events or changing past
+versions. For restricted deployments, have the schema owner initialize the
+tables first and grant the deployment role the access listed above. Keep
+table ownership separate from the deployment role. Holgut does not prune
+events; plan storage and archival accordingly. A database owner can modify
+the table. This is not a tamper-proof or independently stored audit trail.
 
 ## Development
 
@@ -545,7 +769,7 @@ test/integration            PostgreSQL integration tests
 Holgut keeps migration execution deliberately conservative:
 
 - one global advisory lock per migration run;
-- migration body and successful state write in the same transaction;
+- atomic migration and history writes by default; explicit reconciliation for concurrent indexes;
 - failed applications recorded without overwriting an applied version;
 - checksum comparison for applied migrations;
 - out-of-order and orphaned migration guards;

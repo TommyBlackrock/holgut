@@ -22,16 +22,17 @@ var (
 )
 
 type Locker struct {
-	db      *sql.DB
-	key     int64
-	timeout time.Duration
+	db       *sql.DB
+	key      int64
+	timeout  time.Duration
+	expected Target
 }
 
-func NewLocker(db *sql.DB, key int64, timeout time.Duration) *Locker {
+func NewLocker(db *sql.DB, key int64, timeout time.Duration, expected Target) *Locker {
 	if key == 0 {
 		key = defaultAdvisoryLockKey
 	}
-	return &Locker{db: db, key: key, timeout: timeout}
+	return &Locker{db: db, key: key, timeout: timeout, expected: expected}
 }
 
 func (l *Locker) Acquire(ctx context.Context) (engine.Store, func(context.Context) error, error) {
@@ -55,7 +56,7 @@ func (l *Locker) Acquire(ctx context.Context) (engine.Store, func(context.Contex
 			if err := wait.Err(); err != nil {
 				return nil, nil, errors.Join(l.waitError(wait, err), discardConn(conn))
 			}
-			return &Store{db: conn}, l.releaseFunc(conn), nil
+			return &Store{db: conn, expected: l.expected}, l.releaseFunc(conn), nil
 		}
 
 		select {

@@ -98,6 +98,9 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		if opts.MigrationsDir != "./custom" {
 			t.Fatalf("MigrationsDir = %q, want ./custom", opts.MigrationsDir)
 		}
+		if opts.ExpectedDatabase != "db" || opts.ExpectedSchema != "app" {
+			t.Fatalf("unexpected target %q.%q", opts.ExpectedDatabase, opts.ExpectedSchema)
+		}
 		if !opts.AllowNonUTF8 {
 			t.Fatal("AllowNonUTF8 = false, want true")
 		}
@@ -119,6 +122,7 @@ func TestRunUpPassesConfigAndPrintsReport(t *testing.T) {
 		"up",
 		"--dsn", "postgres://db",
 		"--dir", "./custom",
+		"--expect-database", "db", "--expect-schema", "app",
 		"--validate-utf8=false",
 		"--advisory-lock-timeout", "750ms",
 	})
@@ -205,8 +209,8 @@ func TestRunOpenErrorReturnsExecutionCode(t *testing.T) {
 	if code != exitError {
 		t.Fatalf("exit code = %d, want %d", code, exitError)
 	}
-	if !strings.Contains(stderr.String(), "open database: boom") {
-		t.Fatalf("stderr = %q, want open error", stderr.String())
+	if !strings.Contains(stderr.String(), "open database") || strings.Contains(stderr.String(), "boom") {
+		t.Fatalf("stderr = %q, want safe open error", stderr.String())
 	}
 }
 
@@ -243,9 +247,11 @@ func newTestApp(stdout *bytes.Buffer, stderr *bytes.Buffer) app {
 }
 
 type fakeMigrator struct {
+	verboseCalls                   int
 	plan                           holgut.Plan
 	planErr                        error
 	planCalls, upCalls, closeCalls int
+	preflightCalls                 int
 	upReport                       holgut.Report
 	downReport                     holgut.Report
 	redoReport                     holgut.Report
@@ -264,6 +270,11 @@ func (m *fakeMigrator) Plan(context.Context) (holgut.Plan, error) {
 	return m.plan, m.planErr
 }
 
+func (m *fakeMigrator) Preflight(context.Context) (holgut.Plan, error) {
+	m.preflightCalls++
+	return m.plan, m.planErr
+}
+
 func (m *fakeMigrator) Up(context.Context) (holgut.Report, error) {
 	m.upCalls++
 	return m.upReport, m.upErr
@@ -278,6 +289,11 @@ func (m *fakeMigrator) Redo(context.Context) (holgut.Report, error) {
 }
 
 func (m *fakeMigrator) Status(context.Context) ([]holgut.StatusRow, error) {
+	return m.statusRows, m.statusErr
+}
+
+func (m *fakeMigrator) StatusVerbose(context.Context) ([]holgut.StatusRow, error) {
+	m.verboseCalls++
 	return m.statusRows, m.statusErr
 }
 

@@ -7,20 +7,26 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
 	_ engine.Store   = (*Store)(nil)
+	_ engine.Writer  = (*writer)(nil)
 	_ engine.TxStore = (*txStore)(nil)
 )
 
 type txStore struct {
-	tx *sql.Tx
+	tx     *sql.Tx
+	table  string
+	events string
 }
 
-func (s *Store) WithTx(ctx context.Context, fn func(context.Context, engine.TxStore) error) (err error) {
+func (s *writer) WithTx(ctx context.Context, fn func(context.Context, engine.TxStore) error) (err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
@@ -32,16 +38,21 @@ func (s *Store) WithTx(ctx context.Context, fn func(context.Context, engine.TxSt
 			return
 		}
 
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && err == nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			err = fmt.Errorf("rollback transaction: %w", rollbackErr)
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, audit.ErrOutcomeUnknown, fmt.Errorf("rollback transaction: %w", rollbackErr))
 		}
 	}()
 
-	if err := fn(ctx, &txStore{tx: tx}); err != nil {
+	if err := fn(ctx, &txStore{tx: tx, table: s.table, events: s.events}); err != nil {
 		return err
 	}
 
 	if err := tx.Commit(); err != nil {
+		var server *pgconn.PgError
+		rejected := errors.Is(err, pgx.ErrTxCommitRollback) || (errors.As(err, &server) && server.Severity == "ERROR")
+		if !rejected {
+			err = errors.Join(audit.ErrOutcomeUnknown, err)
+		}
 		return fmt.Errorf("commit transaction: %w", err)
 	}
 
@@ -52,7 +63,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(context.Context, engine.TxSt
 
 func (s *txStore) MarkApplied(ctx context.Context, migration domain.Migration, duration time.Duration) error {
 	const query = `
-INSERT INTO holgut_schema_migrations (
+INSERT INTO %s (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
 ) VALUES (
     $1, $2, $3, $4, $5, $5, $6, ''
@@ -71,7 +82,7 @@ ON CONFLICT (version) DO UPDATE SET
 
 	if _, err := s.tx.ExecContext(
 		ctx,
-		query,
+		fmt.Sprintf(query, s.table),
 		migration.Version,
 		migration.Name,
 		migration.Checksum,
@@ -87,7 +98,7 @@ ON CONFLICT (version) DO UPDATE SET
 
 func (s *txStore) MarkRolledBack(ctx context.Context, migration domain.Migration, duration time.Duration) error {
 	const query = `
-INSERT INTO holgut_schema_migrations (
+INSERT INTO %s (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
 ) VALUES (
     $1, $2, $3, $4, NULL, $5, $6, ''
@@ -106,7 +117,7 @@ ON CONFLICT (version) DO UPDATE SET
 
 	if _, err := s.tx.ExecContext(
 		ctx,
-		query,
+		fmt.Sprintf(query, s.table),
 		migration.Version,
 		migration.Name,
 		migration.Checksum,
@@ -120,15 +131,15 @@ ON CONFLICT (version) DO UPDATE SET
 	return nil
 }
 
-func (s *Store) MarkFailed(
+func (s *writer) MarkFailed(
 	ctx context.Context,
 	migration domain.Migration,
-	cause error,
+	errorCode string,
 	duration time.Duration,
 ) error {
 	// A failed Down or a lost commit acknowledgement must not erase an applied version.
 	const query = `
-INSERT INTO holgut_schema_migrations (
+INSERT INTO %s AS history (
     version, name, checksum, status, applied_at, updated_at, duration_ms, error_message
 ) VALUES (
     $1, $2, $3, $4, NULL, $5, $6, $7
@@ -140,24 +151,19 @@ ON CONFLICT (version) DO UPDATE SET
     updated_at = EXCLUDED.updated_at,
     duration_ms = EXCLUDED.duration_ms,
     error_message = EXCLUDED.error_message
-WHERE holgut_schema_migrations.status <> 'applied';
+WHERE history.status <> 'applied';
 `
-
-	message := ""
-	if cause != nil {
-		message = cause.Error()
-	}
 
 	if _, err := s.db.ExecContext(
 		ctx,
-		query,
+		fmt.Sprintf(query, s.table),
 		migration.Version,
 		migration.Name,
 		migration.Checksum,
 		string(domain.StatusFailed),
 		time.Now().UTC(),
 		duration.Milliseconds(),
-		message,
+		audit.SafeStoredCode(errorCode),
 	); err != nil {
 		return fmt.Errorf("mark migration failed: %w", err)
 	}
