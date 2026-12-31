@@ -30,6 +30,7 @@ type VersionRecord struct {
 }
 
 type StatusRow struct {
+	Conflict     *MigrationConflict
 	Batch        *BatchProgress
 	Checksum     string
 	LatestEvent  *audit.Event

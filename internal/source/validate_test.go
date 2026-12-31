@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/TommyBlackrock/holgut/internal/generator"
@@ -51,7 +52,7 @@ func TestValidateReportsAllFilesInOrder(t *testing.T) {
 			t.Errorf("finding %d = %+v, want %+v", i, got, w)
 		}
 	}
-	if got := report.Findings[1].Message; got != "version 20260701120000 is already used by \""+first+"\"" {
+	if got := report.Findings[1].Message; !strings.Contains(got, first) || !strings.Contains(got, second) || !strings.Contains(got, "20260701120001") {
 		t.Errorf("missing conflicting file in %q", got)
 	}
 	if migrations, err := src.All(t.Context()); migrations != nil || !errors.Is(err, sqlparser.ErrInvalidFormat) {

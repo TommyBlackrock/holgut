@@ -116,6 +116,8 @@ func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
 	}
 	seen := make(map[string]string)
 	batches := make(map[string]bool)
+	var suggestion string
+	var suggestionsStarted bool
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -131,8 +133,13 @@ func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
 		} else {
 			file.version, file.name = match[1], match[2]
 			if previous, ok := seen[file.version]; ok {
-				message := fmt.Sprintf("version %s is already used by %q", file.version, previous)
-				file.problem(1, 1, "HG_DUPLICATE_VERSION", message, ErrInvalidMigrationFilename)
+				if !suggestionsStarted {
+					suggestion = latestSQLVersion(entries)
+					suggestionsStarted = true
+				}
+				suggestion = domain.NextVersion(suggestion)
+				conflict := domain.DuplicateVersion(file.version, previous, filename, suggestion)
+				file.problem(1, 1, conflict.Code(), conflict.Error(), errors.Join(ErrInvalidMigrationFilename, conflict))
 			} else {
 				seen[file.version] = filename
 			}
@@ -152,6 +159,18 @@ func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// ReadDir already sorted the entries. Only collisions need a look ahead.
+func latestSQLVersion(entries []os.DirEntry) string {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if !entries[i].IsDir() {
+			if match := sqlFilenamePattern.FindStringSubmatch(entries[i].Name()); match != nil {
+				return match[1]
+			}
+		}
+	}
+	return ""
 }
 
 func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {

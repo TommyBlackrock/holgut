@@ -49,7 +49,7 @@ func planHistory(n, applied int) (*fakeSource, *fakeStore) {
 		}
 	}
 	src := &fakeSource{recorder: r, migrations: files}
-	store := &fakeStore{recorder: r, history: History{HasHistory: applied > 0, Applied: records}}
+	store := &fakeStore{recorder: r, history: History{HasHistory: applied > 0, Records: records}}
 	return src, store
 }
 
@@ -70,7 +70,7 @@ func TestPlanHistoryReadsOnce(t *testing.T) {
 
 	// A subsequent call must still check the last applied checksum.
 	src.recorder.calls = nil
-	store.history.Applied[applied-1].Checksum = "changed"
+	store.history.Records[applied-1].Checksum = "changed"
 	plan, err = e.Plan(t.Context())
 	if !errors.Is(err, ErrChangedMigration) || plan.Pending != nil || !slices.Equal(src.recorder.calls, wantCalls) {
 		t.Fatalf("changed history: calls=%v pending=%d err=%v", src.recorder.calls, len(plan.Pending), err)

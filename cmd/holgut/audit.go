@@ -50,12 +50,15 @@ func (a app) databaseError(operation string, err error) {
 			break
 		}
 	}
-	if errors.Is(err, holgut.ErrOutcomeUnknown) {
-		message = operation + ": migration outcome unknown; inspect status --verbose before retrying"
-	}
 	var mismatch *engine.TargetError
+	var conflict *holgut.MigrationConflict
 	var finding source.Finding
 	switch {
+	case errors.Is(err, holgut.ErrOutcomeUnknown):
+		message = operation + ": migration outcome unknown; inspect status --verbose before retrying"
+	case errors.As(err, &conflict):
+		message = operation + ": " + conflict.Error()
+		code = conflict.Code()
 	case errors.As(err, &mismatch):
 		// An expected name is user input. Do not echo it in diagnostics.
 		message = fmt.Sprintf("%s: unexpected %s %q", operation, mismatch.Kind, mismatch.Actual)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
@@ -12,16 +14,17 @@ import (
 
 // A half-finished Down is just as dangerous as a half-finished Up, even
 // though the history row still says applied. Check both under the same lock.
-func checkBatches(files []domain.Migration, applied []domain.VersionRecord, progress map[string]domain.Checkpoint, resume string) error {
+func checkBatches(files []domain.Migration, records []domain.VersionRecord, progress map[string]domain.Checkpoint, resume string) error {
 	versions := make(map[string]domain.Migration, len(files))
-	active := make(map[string]bool, len(applied))
+	active := make(map[string]bool, len(records))
 	for _, m := range files {
 		versions[m.Version] = m
 	}
-	for _, r := range applied {
-		active[r.Version] = true
+	for _, r := range records {
+		active[r.Version] = r.Status == domain.StatusApplied
 	}
-	for version, p := range progress {
+	for _, version := range slices.Sorted(maps.Keys(progress)) {
+		p := progress[version]
 		m, ok := versions[version]
 		if p.State == domain.BatchCompleted {
 			if !ok && !active[version] && p.Direction == domain.DirectionDown {
@@ -33,11 +36,9 @@ func checkBatches(files []domain.Migration, applied []domain.VersionRecord, prog
 		} else if active[version] != (p.Direction == domain.DirectionDown) {
 			return audit.ErrBatchUnavailable
 		}
-		if !ok {
-			return fmt.Errorf("%w: batch %s", ErrOrphanedMigration, version)
-		}
-		if m.Checksum != p.Checksum || m.Batch == nil || p.Name != m.Name {
-			return fmt.Errorf("%w: batch %s", ErrChangedMigration, version)
+		if !ok || m.Checksum != p.Checksum || m.Batch == nil || p.Name != m.Name {
+			record := domain.VersionRecord{Version: version, Name: p.Name, Checksum: p.Checksum}
+			return domain.HistoryConflict(record, m)
 		}
 		if p.State != domain.BatchCompleted && version != resume {
 			return fmt.Errorf("batch %s: %w", version, BatchStateError(p.State))

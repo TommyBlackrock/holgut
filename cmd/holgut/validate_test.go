@@ -26,6 +26,29 @@ func runOffline(t *testing.T, args ...string) (int, string, string) {
 	return code, out.String(), diagnostic.String()
 }
 
+func TestValidateMergeConflict(t *testing.T) {
+	dir := t.TempDir()
+	const first = "20261231120000_orders.sql"
+	const second = "20261231120000_users.sql"
+	for _, name := range []string{second, first, "20261231235959_later.sql"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("-- +holgut Up\nSELECT 'private';\n-- +holgut Down\nSELECT 1;"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, format := range []string{"text", "json"} {
+		code, out, diag := runOffline(t, "validate", "--dir", dir, "--format", format)
+		if code != exitError || diag != "" || strings.Contains(out, "private") || format == "json" && !json.Valid([]byte(out)) {
+			t.Fatalf("%s: exit=%d stdout=%q stderr=%q", format, code, out, diag)
+		}
+		for _, want := range []string{"HG_DUPLICATE_VERSION", first, second, "20270101000000", "never applied"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in %s", want, out)
+			}
+		}
+	}
+}
+
 func TestValidateOffline(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "20260701120000_users.sql")

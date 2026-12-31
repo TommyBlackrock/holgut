@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 const defaultFilePerm = 0o600
@@ -115,6 +117,43 @@ SELECT 4;`)
 	_, err := src.All(context.Background())
 	if !errors.Is(err, ErrInvalidMigrationFilename) {
 		t.Fatalf("All() error = %v, want ErrInvalidMigrationFilename", err)
+	}
+}
+
+func TestSQLSourceDuplicateSuggestions(t *testing.T) {
+	for _, tc := range []struct {
+		latest string
+		want   []string
+	}{
+		{"20261231235959", []string{"20270101000000", "20270101000001", "20270101000002"}},
+		{"99991231235958", []string{"99991231235959", "", ""}},
+		{"20261301000000", []string{"", "", ""}},
+	} {
+		t.Run(tc.latest, func(t *testing.T) {
+			dir := t.TempDir()
+			const prefix = "20260101000000_"
+			for _, name := range []string{"one", "two", "three", "four"} {
+				writeFile(t, dir, prefix+name+".sql", validSQL)
+			}
+			writeFile(t, dir, tc.latest+"_last.sql", validSQL)
+			src := NewSQL(dir, false)
+			report, err := src.Validate(t.Context())
+			if err != nil || len(report.Findings) != len(tc.want) {
+				t.Fatalf("Validate() = %+v, %v", report, err)
+			}
+			for i, f := range report.Findings {
+				var c *domain.MigrationConflict
+				if !errors.As(f, &c) || c.SuggestedVersion != tc.want[i] {
+					t.Errorf("finding %d: %v, want suggestion %q", i, f, tc.want[i])
+				}
+			}
+			_, err = src.All(t.Context())
+			var c *domain.MigrationConflict
+			if !errors.Is(err, domain.ErrDuplicateMigrationVersion) || !errors.Is(err, ErrInvalidMigrationFilename) ||
+				!errors.As(err, &c) || c.LocalName != prefix+"four.sql" || c.OtherName != prefix+"one.sql" || c.SuggestedVersion != tc.want[0] {
+				t.Fatalf("All() = %v", err)
+			}
+		})
 	}
 }
 

@@ -47,10 +47,11 @@ var (
 	ErrRecoveryRequired      = audit.ErrRecoveryRequired
 	ErrNotApplied            = audit.ErrNotApplied
 	// Plan and Up apply the same migration history checks.
-	ErrChangedMigration    = engine.ErrChangedMigration
-	ErrOrphanedMigration   = engine.ErrOrphanedMigration
-	ErrOutOfOrderMigration = engine.ErrOutOfOrderMigration
-	ErrNoAppliedMigrations = engine.ErrNoAppliedMigrations
+	ErrDuplicateMigrationVersion = engine.ErrDuplicateMigrationVersion
+	ErrChangedMigration          = engine.ErrChangedMigration
+	ErrOrphanedMigration         = engine.ErrOrphanedMigration
+	ErrOutOfOrderMigration       = engine.ErrOutOfOrderMigration
+	ErrNoAppliedMigrations       = engine.ErrNoAppliedMigrations
 )
 
 type Options struct {

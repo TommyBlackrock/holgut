@@ -18,7 +18,7 @@ func TestPlanDoesNotExecute(t *testing.T) {
 	src := &fakeSource{recorder: r, migrations: []domain.Migration{c, a, b}}
 	store := &fakeStore{recorder: r, history: History{
 		Database: "db", Schema: "app", HasHistory: true,
-		Applied: []domain.VersionRecord{newAppliedRecord(a.Version, a.Name, a.Checksum)},
+		Records: []domain.VersionRecord{newAppliedRecord(a.Version, a.Name, a.Checksum)},
 	}}
 
 	plan, err := New(src, store, nil).Plan(t.Context())
@@ -63,7 +63,7 @@ func TestPlanErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &callRecorder{}
 			src := &fakeSource{recorder: r, migrations: tc.files, err: tc.srcErr}
-			store := &fakeStore{recorder: r, history: History{Applied: tc.applied}, appliedErr: tc.readErr}
+			store := &fakeStore{recorder: r, history: History{Records: tc.applied}, appliedErr: tc.readErr}
 			plan, err := New(src, store, nil).Plan(t.Context())
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Plan() error = %v, want %v", err, tc.want)

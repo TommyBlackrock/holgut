@@ -44,13 +44,12 @@ func (s *GoSource) All(ctx context.Context) ([]domain.Migration, error) {
 		}
 
 		if previousName, ok := seenVersions[normalized.Version]; ok {
-			return nil, fmt.Errorf(
-				"%w: duplicate version %q in %q and %q",
-				ErrInvalidGoMigration,
-				normalized.Version,
-				previousName,
-				normalized.Name,
-			)
+			var latest string
+			for _, m := range s.migrations {
+				latest = max(latest, strings.TrimSpace(m.Version))
+			}
+			conflict := domain.DuplicateVersion(normalized.Version, previousName, normalized.Name, domain.NextVersion(latest))
+			return nil, fmt.Errorf("%w: %w", ErrInvalidGoMigration, conflict)
 		}
 		seenVersions[normalized.Version] = normalized.Name
 

@@ -267,6 +267,42 @@ Check the error before using the result. A plan is a snapshot, not a rehearsal:
 it cannot prove SQL validity, write permissions or execution time. A later
 `up` rebuilds the plan against the current history under the advisory lock.
 
+### Resolving migration conflicts
+
+After merging branches, run `holgut validate` on the combined directory, then
+`holgut status --strict` and `holgut plan` against each deployment target.
+Validation can find duplicate SQL versions offline. Only a database comparison
+can detect changes to applied history or a new migration below the current version.
+
+| Diagnostic | What to check |
+| --- | --- |
+| `HG_DUPLICATE_VERSION` | Two files or Go registrations share a version. Identify which change, if any, is unpublished. |
+| `HG_CHANGED_MIGRATION` | Compare the local and recorded checksums. Restore the original migration and put further changes in a new one. |
+| `HG_ORPHANED_MIGRATION` | Restore the missing migration from the release that supplied the recorded version. |
+| `HG_OUT_OF_ORDER` | A local change precedes the highest applied version. Review both migrations and their dependencies. |
+
+For a duplicate or an out-of-order change, Holgut may suggest a UTC version
+one second after the latest version it can see. Online planning includes failed
+and rolled-back versions in this limit, but does not treat them as applied.
+Offline validation sees only local files. The suggestion is not reserved.
+**Use it only for an unpublished change that has never run in any environment.**
+Recheck dependent versions (including `RequiresBatch`), validate and plan again.
+If both branches have shipped, reconcile their histories before deploying.
+Holgut never renumbers files, edits history or marks a conflict as applied.
+
+In Go, use `errors.Is` with `holgut.ErrDuplicateMigrationVersion`,
+`holgut.ErrChangedMigration`, `holgut.ErrOrphanedMigration` or
+`holgut.ErrOutOfOrderMigration`. Use `errors.As` to inspect the conflict
+without parsing the diagnostic text:
+
+```go
+var conflict *holgut.MigrationConflict
+if errors.As(err, &conflict) {
+    log.Printf("%s: version %s, local %q, other %q",
+        conflict.Code(), conflict.Version, conflict.LocalName, conflict.OtherName)
+}
+```
+
 ## PostgreSQL Preflight
 
 Use `plan` to review pending work with a read-only account. Run `preflight` with

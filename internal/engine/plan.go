@@ -2,177 +2,99 @@ package engine
 
 import (
 	"errors"
-	"fmt"
 	"sort"
 
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 var (
-	ErrDuplicateMigrationVersion = errors.New("duplicate migration version")
-	ErrChangedMigration          = errors.New("changed migration")
-	ErrOrphanedMigration         = errors.New("orphaned migration")
-	ErrOutOfOrderMigration       = errors.New("out-of-order migration")
+	ErrDuplicateMigrationVersion = domain.ErrDuplicateMigrationVersion
+	ErrChangedMigration          = domain.ErrChangedMigration
+	ErrOrphanedMigration         = domain.ErrOrphanedMigration
+	ErrOutOfOrderMigration       = domain.ErrOutOfOrderMigration
 	ErrNoAppliedMigrations       = errors.New("no applied migrations")
 )
 
-func planUp(
-	migrations []domain.Migration,
-	appliedMigrations []domain.VersionRecord,
-) ([]domain.Migration, error) {
-	sortedMigrations := append([]domain.Migration(nil), migrations...)
-	sort.Slice(sortedMigrations, func(i, j int) bool {
-		return sortedMigrations[i].Version < sortedMigrations[j].Version
-	})
+type historyIndex struct {
+	local    map[string]domain.Migration
+	recorded map[string]domain.VersionRecord
+	current  domain.VersionRecord
+	latest   string
+}
 
-	migrationsByVersion := make(map[string]domain.Migration, len(sortedMigrations))
-	for _, migration := range sortedMigrations {
-		previous, ok := migrationsByVersion[migration.Version]
-		if ok {
-			return nil, fmt.Errorf(
-				"%w: version %q in %q and %q",
-				ErrDuplicateMigrationVersion,
-				migration.Version,
-				previous.Name,
-				migration.Name,
-			)
-		}
-
-		migrationsByVersion[migration.Version] = migration
+// Both directions must reject the same conflict. Check records in history
+// order rather than iterating over a map with an arbitrary first mismatch.
+func indexHistory(files []domain.Migration, records []domain.VersionRecord) (historyIndex, error) {
+	h := historyIndex{
+		local:    make(map[string]domain.Migration, len(files)),
+		recorded: make(map[string]domain.VersionRecord, len(records)),
 	}
-
-	appliedByVersion := make(map[string]domain.VersionRecord, len(appliedMigrations))
-	maxAppliedVersion := ""
-
-	for _, record := range appliedMigrations {
-		previous, ok := appliedByVersion[record.Version]
-		if ok {
-			return nil, fmt.Errorf(
-				"%w: applied version %q in %q and %q",
-				ErrDuplicateMigrationVersion,
-				record.Version,
-				previous.Name,
-				record.Name,
-			)
+	for _, file := range files {
+		if previous, ok := h.local[file.Version]; ok {
+			return historyIndex{}, domain.DuplicateVersion(file.Version, previous.Name, file.Name, "")
 		}
-
-		appliedByVersion[record.Version] = record
-
-		if record.Version > maxAppliedVersion {
-			maxAppliedVersion = record.Version
+		h.local[file.Version] = file
+	}
+	for _, record := range records {
+		if previous, ok := h.recorded[record.Version]; ok {
+			return historyIndex{}, domain.DuplicateVersion(record.Version, previous.Name, record.Name, "")
+		}
+		h.recorded[record.Version] = record
+		// Failed and rolled-back versions still occupy their identifiers.
+		h.latest = max(h.latest, record.Version)
+		if record.Status == domain.StatusApplied && record.Version > h.current.Version {
+			h.current = record
 		}
 	}
-
-	for version, record := range appliedByVersion {
-		migration, ok := migrationsByVersion[version]
-		if !ok {
-			return nil, fmt.Errorf(
-				"%w: applied version %q is missing from source",
-				ErrOrphanedMigration,
-				record.Version,
-			)
-		}
-
-		if migration.Checksum != record.Checksum {
-			return nil, fmt.Errorf(
-				"%w: version %q checksum mismatch",
-				ErrChangedMigration,
-				version,
-			)
-		}
-	}
-
-	pending := make([]domain.Migration, 0)
-
-	for _, migration := range sortedMigrations {
-		if _, ok := appliedByVersion[migration.Version]; ok {
+	for _, record := range records {
+		if record.Status != domain.StatusApplied {
 			continue
 		}
-
-		if maxAppliedVersion != "" && migration.Version < maxAppliedVersion {
-			return nil, fmt.Errorf(
-				"%w: version %q is lower than current DB version %q",
-				ErrOutOfOrderMigration,
-				migration.Version,
-				maxAppliedVersion,
-			)
+		file, ok := h.local[record.Version]
+		if !ok || file.Checksum != record.Checksum {
+			return historyIndex{}, domain.HistoryConflict(record, file)
 		}
-
-		pending = append(pending, migration)
 	}
+	return h, nil
+}
 
+func planUp(
+	migrations []domain.Migration,
+	records []domain.VersionRecord,
+) ([]domain.Migration, error) {
+	h, err := indexHistory(migrations, records)
+	if err != nil {
+		return nil, err
+	}
+	pending := make([]domain.Migration, 0)
+	for _, file := range migrations {
+		if h.recorded[file.Version].Status != domain.StatusApplied {
+			pending = append(pending, file)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		return pending[i].Version < pending[j].Version
+	})
+	if len(pending) > 0 && pending[0].Version < h.current.Version {
+		var suggestion string
+		if _, attempted := h.recorded[pending[0].Version]; !attempted {
+			suggestion = domain.NextVersion(max(h.latest, pending[len(pending)-1].Version))
+		}
+		return nil, domain.OutOfOrder(pending[0], h.current, suggestion)
+	}
 	return pending, nil
 }
 
 func planDown(
 	migrations []domain.Migration,
-	appliedMigrations []domain.VersionRecord,
+	records []domain.VersionRecord,
 ) (domain.Migration, error) {
-	if len(appliedMigrations) == 0 {
+	h, err := indexHistory(migrations, records)
+	if err != nil {
+		return domain.Migration{}, err
+	}
+	if h.current.Version == "" {
 		return domain.Migration{}, ErrNoAppliedMigrations
 	}
-
-	sortedMigrations := append([]domain.Migration(nil), migrations...)
-	sort.Slice(sortedMigrations, func(i, j int) bool {
-		return sortedMigrations[i].Version < sortedMigrations[j].Version
-	})
-
-	migrationsByVersion := make(map[string]domain.Migration, len(sortedMigrations))
-	for _, migration := range sortedMigrations {
-		previous, ok := migrationsByVersion[migration.Version]
-		if ok {
-			return domain.Migration{}, fmt.Errorf(
-				"%w: version %q in %q and %q",
-				ErrDuplicateMigrationVersion,
-				migration.Version,
-				previous.Name,
-				migration.Name,
-			)
-		}
-
-		migrationsByVersion[migration.Version] = migration
-	}
-
-	appliedByVersion := make(map[string]domain.VersionRecord, len(appliedMigrations))
-	maxAppliedVersion := ""
-
-	for _, record := range appliedMigrations {
-		previous, ok := appliedByVersion[record.Version]
-		if ok {
-			return domain.Migration{}, fmt.Errorf(
-				"%w: applied version %q in %q and %q",
-				ErrDuplicateMigrationVersion,
-				record.Version,
-				previous.Name,
-				record.Name,
-			)
-		}
-
-		appliedByVersion[record.Version] = record
-
-		if record.Version > maxAppliedVersion {
-			maxAppliedVersion = record.Version
-		}
-	}
-
-	for version, record := range appliedByVersion {
-		migration, ok := migrationsByVersion[version]
-		if !ok {
-			return domain.Migration{}, fmt.Errorf(
-				"%w: applied version %q is missing from source",
-				ErrOrphanedMigration,
-				record.Version,
-			)
-		}
-
-		if migration.Checksum != record.Checksum {
-			return domain.Migration{}, fmt.Errorf(
-				"%w: version %q checksum mismatch",
-				ErrChangedMigration,
-				version,
-			)
-		}
-	}
-
-	return migrationsByVersion[maxAppliedVersion], nil
+	return h.local[h.current.Version], nil
 }

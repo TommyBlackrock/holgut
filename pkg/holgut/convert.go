@@ -40,6 +40,7 @@ func publicStatusRows(rows []domain.StatusRow) []StatusRow {
 
 	for _, row := range rows {
 		publicRows = append(publicRows, StatusRow{
+			Conflict:     row.Conflict,
 			Batch:        row.Batch,
 			Checksum:     row.Checksum,
 			LatestEvent:  row.LatestEvent,

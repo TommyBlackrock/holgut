@@ -28,12 +28,17 @@ func CheckStatus(rows []StatusRow) error {
 	var issues []error
 	for _, row := range rows {
 		add := func(err error) {
+			if c := row.Conflict; c != nil && c.Version == row.Version && errors.Is(c, err) {
+				issues = append(issues, fmt.Errorf("%s: %w", c.Code(), c))
+				return
+			}
 			issues = append(issues, fmt.Errorf("version %q: %w", row.Version, err))
 		}
 		switch row.Status {
 		case StatusApplied:
 		case StatusPending, StatusRolledBack:
-			if row.Version < current {
+			// A changed or orphaned file can mask the highest applied version.
+			if row.Version < current || (row.Conflict != nil && errors.Is(row.Conflict, ErrOutOfOrderMigration)) {
 				add(ErrOutOfOrderMigration)
 			}
 		case StatusFailed:

@@ -120,9 +120,9 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		}
 		return report, fmt.Errorf("prepare migration target: %w", err)
 	}
-	applied, err := writer.AppliedVersions(ctx)
+	records, err := writer.VersionRecords(ctx)
 	if err != nil {
-		return report, fmt.Errorf("list applied migrations: %w", err)
+		return report, fmt.Errorf("list migration versions: %w", err)
 	}
 
 	unfinished, err := writer.UnfinishedIndex(ctx)
@@ -143,7 +143,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 	if checkpoints == nil {
 		checkpoints = make(map[string]domain.Checkpoint)
 	}
-	if err := checkBatches(migrations, applied, checkpoints, e.batchVersion); err != nil {
+	if err := checkBatches(migrations, records, checkpoints, e.batchVersion); err != nil {
 		return report, err
 	}
 	var resumed *domain.Checkpoint
@@ -167,7 +167,10 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command,
 		resume: unfinished, timeouts: e.timeouts, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
 	var current, prior string
-	for _, record := range applied {
+	for _, record := range records {
+		if record.Status != domain.StatusApplied {
+			continue
+		}
 		if record.Version > current {
 			prior, current = current, record.Version
 		} else {
@@ -185,7 +188,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 				return m.Version > through
 			})
 		}
-		report.Planned, err = checkedPlanUp(migrations, applied)
+		report.Planned, err = checkedPlanUp(migrations, records)
 		if err != nil {
 			return report, err
 		}
@@ -205,7 +208,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		return report, nil
 	}
 
-	migration, err := planDown(migrations, applied)
+	migration, err := planDown(migrations, records)
 	if err != nil {
 		return report, fmt.Errorf("plan %s migration: %w", command, err)
 	}
@@ -260,7 +263,7 @@ func (e *Engine) status(ctx context.Context, verbose bool) ([]domain.StatusRow, 
 		return nil, fmt.Errorf("list migration versions: %w", err)
 	}
 
-	rows := buildStatusRows(migrations, records)
+	rows := buildStatusRows(migrations, records, events)
 	if verbose {
 		// An interrupted first Up may not have a history row or even a local file.
 		for version, event := range events {
@@ -293,6 +296,7 @@ func (e *Engine) DBVersion(ctx context.Context) (string, error) {
 func buildStatusRows(
 	migrations []domain.Migration,
 	records []domain.VersionRecord,
+	events map[string]audit.Event,
 ) []domain.StatusRow {
 	migrationsByVersion := make(map[string]domain.Migration, len(migrations))
 	for _, migration := range migrations {
@@ -302,7 +306,11 @@ func buildStatusRows(
 	seenVersions := make(map[string]struct{}, len(records))
 	rows := make([]domain.StatusRow, 0, len(migrations)+len(records))
 
+	var current domain.VersionRecord
 	for _, record := range records {
+		if record.Status == domain.StatusApplied && record.Version > current.Version {
+			current = record
+		}
 		migration, hasMigration := migrationsByVersion[record.Version]
 		seenVersions[record.Version] = struct{}{}
 
@@ -319,7 +327,12 @@ func buildStatusRows(
 			}
 		}
 
+		var conflict *domain.MigrationConflict
+		if status == domain.StatusChanged || status == domain.StatusOrphaned {
+			conflict = domain.HistoryConflict(record, migration)
+		}
 		rows = append(rows, domain.StatusRow{
+			Conflict:     conflict,
 			Batch:        record.Batch,
 			Version:      record.Version,
 			Checksum:     record.Checksum,
@@ -348,6 +361,24 @@ func buildStatusRows(
 		return rows[i].Version < rows[j].Version
 	})
 
+	if current.Version != "" {
+		latest := rows[len(rows)-1].Version
+		for i := range rows {
+			row := &rows[i]
+			if row.Version >= current.Version {
+				break
+			}
+			if row.Status != domain.StatusPending && row.Status != domain.StatusRolledBack {
+				continue
+			}
+			var suggested string
+			if _, attempted := events[row.Version]; !attempted && row.Status == domain.StatusPending && row.Batch == nil {
+				latest = domain.NextVersion(latest)
+				suggested = latest
+			}
+			row.Conflict = domain.OutOfOrder(migrationsByVersion[row.Version], current, suggested)
+		}
+	}
 	return rows
 }
 
