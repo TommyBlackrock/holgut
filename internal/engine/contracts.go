@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
@@ -15,23 +16,30 @@ type Store interface {
 	// ReadHistory must not bootstrap the history table or acquire migration locks.
 	ReadHistory(ctx context.Context) (History, error)
 	AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
+	StatusWithEvents(ctx context.Context) ([]domain.VersionRecord, map[string]audit.Event, error)
 	DBVersion(ctx context.Context) (string, error)
 	// Prepare checks the locked session and binds writes to its target schema.
 	Prepare(ctx context.Context) (Writer, error)
 }
 
+type EventWriter interface {
+	AppendEvent(context.Context, audit.Event) (audit.Event, error)
+}
+
 type Writer interface {
+	EventWriter
 	AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	MarkFailed(
 		ctx context.Context,
 		migration domain.Migration,
-		cause error,
+		errorCode string,
 		duration time.Duration,
 	) error
 }
 
 type TxStore interface {
+	EventWriter
 	ExecMigration(context.Context, domain.Migration, domain.Direction) error
 	MarkApplied(context.Context, domain.Migration, time.Duration) error
 	MarkRolledBack(context.Context, domain.Migration, time.Duration) error

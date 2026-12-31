@@ -7,6 +7,7 @@ import (
 
 func publicReport(report engine.Report) Report {
 	return Report{
+		RunID:      report.RunID,
 		Planned:    publicMigrationSummaries(report.Planned),
 		Applied:    publicMigrationSummaries(report.Applied),
 		RolledBack: publicMigrationSummaries(report.RolledBack),
@@ -37,6 +38,8 @@ func publicStatusRows(rows []domain.StatusRow) []StatusRow {
 
 	for _, row := range rows {
 		publicRows = append(publicRows, StatusRow{
+			Checksum:     row.Checksum,
+			LatestEvent:  row.LatestEvent,
 			Version:      row.Version,
 			Name:         row.Name,
 			Status:       Status(row.Status),

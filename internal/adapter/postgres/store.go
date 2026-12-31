@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 )
@@ -27,8 +28,10 @@ func NewStore(db *sql.DB, expected Target) *Store {
 }
 
 type writer struct {
-	db    database
-	table string
+	db     database
+	table  string
+	events string
+	target engine.History
 }
 
 // Prepare runs on the advisory lock owner. Never cache the resolved table on the pool.
@@ -40,17 +43,23 @@ func (s *Store) Prepare(ctx context.Context) (engine.Writer, error) {
 	if err := target.CheckWrite(); err != nil {
 		return nil, err
 	}
-	w := &writer{db: s.db, table: historyTable(target.Schema)}
+	w := &writer{db: s.db, table: historyTable(target.Schema), events: eventsTable(target.Schema), target: target}
+	var ddl string
 	if !target.HasHistory {
-		if err := w.createHistory(ctx); err != nil {
-			return nil, err
+		ddl = fmt.Sprintf(createHistorySQL, w.table)
+	}
+	if !target.HasEvents {
+		ddl += fmt.Sprintf(createEventsSQL, w.events)
+	}
+	if ddl != "" {
+		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+			return nil, fmt.Errorf("create migration tables: %w", err)
 		}
 	}
 	return w, nil
 }
 
-func (s *writer) createHistory(ctx context.Context) error {
-	const query = `
+const createHistorySQL = `
 CREATE TABLE %[1]s (
     version       varchar(14) PRIMARY KEY CHECK (version ~ '^[0-9]{14}$'),
     name          text NOT NULL,
@@ -65,13 +74,6 @@ CREATE TABLE %[1]s (
 CREATE INDEX holgut_schema_migrations_status_version_idx
     ON %[1]s (status, version);
 `
-
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(query, s.table)); err != nil {
-		return fmt.Errorf("create version table: %w", err)
-	}
-
-	return nil
-}
 
 const appliedVersionsSQL = `
 SELECT version, name, status, checksum, applied_at, updated_at, duration_ms, error_message
@@ -89,7 +91,12 @@ func (s *writer) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, e
 	return records, nil
 }
 
-func (s *Store) AllVersions(ctx context.Context) (records []domain.VersionRecord, err error) {
+func (s *Store) AllVersions(ctx context.Context) ([]domain.VersionRecord, error) {
+	records, _, err := s.status(ctx, false)
+	return records, err
+}
+
+func (s *Store) status(ctx context.Context, verbose bool) (records []domain.VersionRecord, events map[string]audit.Event, err error) {
 	const query = `
 SELECT version, name, status, checksum, applied_at, updated_at, duration_ms, error_message
 FROM %s
@@ -98,9 +105,12 @@ ORDER BY version;
 	_, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
 		var readErr error
 		records, readErr = queryVersionRecords(ctx, tx, fmt.Sprintf(query, historyTable(target.Schema)))
+		if verbose && readErr == nil {
+			events, readErr = latestEvents(ctx, tx, target)
+		}
 		return readErr
 	})
-	return records, err
+	return records, events, err
 }
 
 func (s *Store) DBVersion(ctx context.Context) (version string, err error) {

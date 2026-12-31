@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
@@ -112,9 +113,11 @@ func TestEngineUpAppliesPendingMigrations(t *testing.T) {
 		"lock.acquire",
 		"store.prepare",
 		"store.applied_versions",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:up",
 		"tx.mark_applied:20260701120002",
+		"tx.event:succeeded",
 		"store.with_tx.commit",
 		"lock.release",
 	}
@@ -180,13 +183,17 @@ func TestEngineUpMarksFailedAndStopsWhenMigrationFails(t *testing.T) {
 		"lock.acquire",
 		"store.prepare",
 		"store.applied_versions",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120001:up",
 		"tx.mark_applied:20260701120001",
+		"tx.event:succeeded",
 		"store.with_tx.commit",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:up",
 		"store.with_tx.rollback",
+		"store.event:failed",
 		"store.mark_failed:20260701120002",
 		"lock.release",
 	}
@@ -244,9 +251,11 @@ func TestEngineDownRollsBackLatestAppliedMigration(t *testing.T) {
 		"lock.acquire",
 		"store.prepare",
 		"store.applied_versions",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
 		"tx.mark_rolled_back:20260701120002",
+		"tx.event:succeeded",
 		"store.with_tx.commit",
 		"lock.release",
 	}
@@ -313,9 +322,11 @@ func TestEngineDownMarksFailedWhenRollbackMigrationFails(t *testing.T) {
 		"lock.acquire",
 		"store.prepare",
 		"store.applied_versions",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
 		"store.with_tx.rollback",
+		"store.event:failed",
 		"store.mark_failed:20260701120002",
 		"lock.release",
 	}
@@ -378,13 +389,17 @@ func TestEngineRedoRollsBackAndAppliesLatestMigration(t *testing.T) {
 		"lock.acquire",
 		"store.prepare",
 		"store.applied_versions",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:down",
 		"tx.mark_rolled_back:20260701120002",
+		"tx.event:succeeded",
 		"store.with_tx.commit",
+		"store.event:started",
 		"store.with_tx.begin",
 		"tx.exec:20260701120002:up",
 		"tx.mark_applied:20260701120002",
+		"tx.event:succeeded",
 		"store.with_tx.commit",
 		"lock.release",
 	}
@@ -619,6 +634,8 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
+	events    []audit.Event
+	eventErr  map[string]error
 	history   History
 	recorder  *callRecorder
 	applied   []domain.VersionRecord
@@ -631,6 +648,7 @@ type fakeStore struct {
 	allErr          error
 	appliedErr      error
 	withTxErr       error
+	commitErr       error
 	markFailedErr   error
 	markFailedCalls int
 }
@@ -695,6 +713,19 @@ func (s *fakeStore) DBVersion(ctx context.Context) (string, error) {
 	return s.dbVersion, nil
 }
 
+func (s *fakeStore) StatusWithEvents(ctx context.Context) ([]domain.VersionRecord, map[string]audit.Event, error) {
+	return s.all, nil, s.allErr
+}
+
+func (s *fakeStore) AppendEvent(_ context.Context, event audit.Event) (audit.Event, error) {
+	s.recorder.add("store.event:" + event.Result)
+	if err := s.eventErr[event.Result]; err != nil {
+		return audit.Event{}, err
+	}
+	s.events = append(s.events, event)
+	return event, nil
+}
+
 func (s *fakeStore) WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
 	s.recorder.add("store.with_tx.begin")
 
@@ -708,13 +739,13 @@ func (s *fakeStore) WithTx(ctx context.Context, fn func(context.Context, TxStore
 	}
 
 	s.recorder.add("store.with_tx.commit")
-	return nil
+	return s.commitErr
 }
 
 func (s *fakeStore) MarkFailed(
 	ctx context.Context,
 	migration domain.Migration,
-	cause error,
+	errorCode string,
 	duration time.Duration,
 ) error {
 	s.markFailedCalls++
@@ -724,12 +755,20 @@ func (s *fakeStore) MarkFailed(
 }
 
 type fakeTxStore struct {
+	eventErr error
+	events   []audit.Event
 	recorder *callRecorder
 
 	execErr                   error
 	execErrByVersion          map[string]error
 	execErrByVersionDirection map[string]error
 	markAppliedErr            error
+}
+
+func (s *fakeTxStore) AppendEvent(_ context.Context, event audit.Event) (audit.Event, error) {
+	s.recorder.add("tx.event:" + event.Result)
+	s.events = append(s.events, event)
+	return event, s.eventErr
 }
 
 func (s *fakeTxStore) ExecMigration(

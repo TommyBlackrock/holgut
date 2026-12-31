@@ -1,0 +1,143 @@
+// Package audit defines the safe, append-only record of a migration attempt.
+package audit
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"regexp"
+	"runtime/debug"
+	"time"
+)
+
+const (
+	Started   = "started"
+	Succeeded = "succeeded"
+	Failed    = "failed"
+)
+
+// ErrOutcomeUnknown means the transport did not confirm commit or rollback.
+var ErrOutcomeUnknown = errors.New("migration outcome unknown; check history before retrying")
+
+type Metadata struct {
+	Actor         string `json:"actor"`
+	Environment   string `json:"environment"`
+	GitSHA        string `json:"git_sha"`
+	TraceID       string `json:"trace_id"`
+	HolgutVersion string `json:"holgut_version"`
+}
+
+type Event struct {
+	Metadata
+	EventID    int64     `json:"event_id"`
+	RunID      string    `json:"run_id"`
+	Time       time.Time `json:"occurred_at"`
+	Command    string    `json:"command"`
+	Version    string    `json:"migration_version"`
+	Name       string    `json:"migration_name"`
+	Checksum   string    `json:"checksum"`
+	Direction  string    `json:"direction"`
+	Attempt    int64     `json:"attempt"`
+	Before     string    `json:"version_before"`
+	After      string    `json:"version_after"`
+	Host       string    `json:"db_host"`
+	Database   string    `json:"db_name"`
+	Schema     string    `json:"db_schema"`
+	Role       string    `json:"db_role"`
+	Result     string    `json:"result"`
+	DurationMS int64     `json:"duration_ms"`
+	ErrorCode  string    `json:"error_code"`
+}
+
+var (
+	label    = regexp.MustCompile(`^[[:alnum:]_.@+-]{1,128}$`)
+	revision = regexp.MustCompile(`^[a-fA-F0-9]{7,64}$`)
+	state    = regexp.MustCompile(`^[0-9A-Z]{5}$`)
+)
+
+// Validate checks operator labels before copying them to the DB or a logger.
+func (m Metadata) Validate() error {
+	for _, v := range []string{m.Actor, m.Environment, m.TraceID} {
+		if v != "" && !label.MatchString(v) {
+			return errors.New("invalid audit label: use 1-128 letters, digits or _.@+-")
+		}
+	}
+	if m.GitSHA != "" && !revision.MatchString(m.GitSHA) {
+		return errors.New("invalid git SHA: expected 7-64 hexadecimal characters")
+	}
+	return nil
+}
+
+func (m Metadata) Resolve() (Metadata, error) {
+	if err := m.Validate(); err != nil {
+		return Metadata{}, err
+	}
+	m.HolgutVersion = "devel"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if info.Main.Path == "github.com/TommyBlackrock/holgut" {
+			if info.Main.Version != "" && info.Main.Version != "(devel)" {
+				m.HolgutVersion = info.Main.Version
+			}
+			for _, setting := range info.Settings {
+				if setting.Key == "vcs.revision" && m.GitSHA == "" && revision.MatchString(setting.Value) {
+					m.GitSHA = setting.Value
+				}
+			}
+		}
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/TommyBlackrock/holgut" && dep.Replace == nil {
+				m.HolgutVersion = dep.Version
+			}
+		}
+	}
+	return m, nil
+}
+
+// ErrorCode never copies driver messages, SQL arguments or callback errors.
+func ErrorCode(err error) string {
+	var pg interface{ SQLState() string }
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrOutcomeUnknown):
+		return "OUTCOME_UNKNOWN"
+	case errors.Is(err, context.Canceled):
+		return "CANCELED"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "DEADLINE_EXCEEDED"
+	case errors.As(err, &pg):
+		if code := pg.SQLState(); state.MatchString(code) {
+			return code
+		}
+	}
+	return "MIGRATION_ERROR"
+}
+
+func SafeStoredCode(value string) string {
+	switch value {
+	case "", "CANCELED", "DEADLINE_EXCEEDED", "OUTCOME_UNKNOWN", "MIGRATION_ERROR":
+		return value
+	}
+	if state.MatchString(value) {
+		return value
+	}
+	return "MIGRATION_ERROR"
+}
+
+func (e Event) Log(ctx context.Context, logger *slog.Logger) {
+	if logger == nil {
+		return
+	}
+	level := slog.LevelInfo
+	if e.ErrorCode != "" {
+		level = slog.LevelError
+	}
+	logger.Log(ctx, level, "migration attempt",
+		"event_id", e.EventID, "run_id", e.RunID, "command", e.Command,
+		"migration_version", e.Version, "migration_name", e.Name, "direction", e.Direction,
+		"checksum", e.Checksum, "attempt", e.Attempt, "duration_ms", e.DurationMS,
+		"version_before", e.Before, "version_after", e.After, "result", e.Result,
+		"db_host", e.Host, "db_name", e.Database, "db_schema", e.Schema, "db_role", e.Role,
+		"actor", e.Actor, "environment", e.Environment, "git_sha", e.GitSHA,
+		"holgut_version", e.HolgutVersion, "trace_id", e.TraceID, "error_code", e.ErrorCode)
+}

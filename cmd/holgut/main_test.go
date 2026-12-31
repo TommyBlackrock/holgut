@@ -209,8 +209,8 @@ func TestRunOpenErrorReturnsExecutionCode(t *testing.T) {
 	if code != exitError {
 		t.Fatalf("exit code = %d, want %d", code, exitError)
 	}
-	if !strings.Contains(stderr.String(), "open database: boom") {
-		t.Fatalf("stderr = %q, want open error", stderr.String())
+	if !strings.Contains(stderr.String(), "open database") || strings.Contains(stderr.String(), "boom") {
+		t.Fatalf("stderr = %q, want safe open error", stderr.String())
 	}
 }
 
@@ -247,6 +247,7 @@ func newTestApp(stdout *bytes.Buffer, stderr *bytes.Buffer) app {
 }
 
 type fakeMigrator struct {
+	verboseCalls                   int
 	plan                           holgut.Plan
 	planErr                        error
 	planCalls, upCalls, closeCalls int
@@ -288,6 +289,11 @@ func (m *fakeMigrator) Redo(context.Context) (holgut.Report, error) {
 }
 
 func (m *fakeMigrator) Status(context.Context) ([]holgut.StatusRow, error) {
+	return m.statusRows, m.statusErr
+}
+
+func (m *fakeMigrator) StatusVerbose(context.Context) ([]holgut.StatusRow, error) {
+	m.verboseCalls++
 	return m.statusRows, m.statusErr
 }
 

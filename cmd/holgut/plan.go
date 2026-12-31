@@ -22,7 +22,7 @@ func (a app) runPlan(ctx context.Context, m migrator, command, format string, st
 	}
 	plan, err := preview(ctx)
 	if err != nil && !errors.Is(err, holgut.ErrTransactionControl) && plan.Preflight == nil {
-		writef(a.stderr, "%s failed: %v\n", label, err)
+		a.databaseError(label+" failed", err)
 		return exitError
 	}
 

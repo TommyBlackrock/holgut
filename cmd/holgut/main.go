@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/config"
 	"github.com/TommyBlackrock/holgut/internal/generator"
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
@@ -31,6 +33,7 @@ type migrator interface {
 	Down(context.Context) (holgut.Report, error)
 	Redo(context.Context) (holgut.Report, error)
 	Status(context.Context) ([]holgut.StatusRow, error)
+	StatusVerbose(context.Context) ([]holgut.StatusRow, error)
 	DBVersion(context.Context) (string, error)
 	Close() error
 }
@@ -45,6 +48,7 @@ type app struct {
 	lookupEnv func(string) (string, bool)
 	open      openFunc
 	createSQL createSQLFunc
+	logger    *slog.Logger
 }
 
 func main() {
@@ -148,13 +152,26 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitSuccess
 	}
 
-	var dryRun, strict bool
+	var dryRun, strict, verbose bool
+	var labels audit.Metadata
+	logFormat := "text"
 	format := "text"
 	cfg, rest, err := config.Load(config.LoadOptions{
 		Args:       args,
 		RequireDSN: true,
 		LookupEnv:  a.lookupEnv,
 		RegisterFlags: func(flags *flag.FlagSet) {
+			if command == "up" || command == "down" || command == "redo" {
+				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
+				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
+				flags.StringVar(&labels.Environment, "environment", "", "deployment environment")
+				flags.StringVar(&labels.GitSHA, "git-sha", "", "deployment commit")
+				flags.StringVar(&labels.TraceID, "trace-id", "", "deployment trace ID")
+			}
+			if command == "status" {
+				flags.BoolVar(&verbose, "verbose", false, "include latest audit events")
+				flags.StringVar(&format, "format", "text", "status output: text or json")
+			}
 			if command == "up" {
 				flags.BoolVar(&dryRun, "dry-run", false, "preview migrations without applying them")
 			}
@@ -175,11 +192,19 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	preview := command == "plan" || command == "preflight" || dryRun
+	if logFormat != "text" && logFormat != "json" || format != "text" && format != "json" {
+		writeln(a.stderr, "usage error: expected format text or json")
+		return exitUsage
+	}
+	if err := labels.Validate(); err != nil {
+		writef(a.stderr, "usage error: %v\n", err)
+		return exitUsage
+	}
 	if command == "up" && !preview && hasPreviewFlag(args) {
 		writeln(a.stderr, "usage error: preview flags require up --dry-run")
 		return exitUsage
 	}
-	if preview && (format != "text" && format != "json" || cfg.MigrationsDir == "") {
+	if preview && cfg.MigrationsDir == "" {
 		writef(a.stderr, "usage error: %s requires a non-empty directory and --format text or json\n", command)
 		return exitUsage
 	}
@@ -196,7 +221,12 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitUsage
 	}
 
+	if !preview && (command == "up" || command == "down" || command == "redo") {
+		a.logger = newAuditLogger(a.stderr, logFormat)
+	}
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
+		Actor: labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
+		Logger:              a.logger,
 		ExpectedDatabase:    cfg.ExpectedDatabase,
 		ExpectedSchema:      cfg.ExpectedSchema,
 		MigrationsDir:       cfg.MigrationsDir,
@@ -204,7 +234,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		AdvisoryLockTimeout: cfg.AdvisoryLockTimeout,
 	})
 	if err != nil {
-		writef(a.stderr, "open database: %v\n", err)
+		a.databaseError("open database", err)
 
 		return exitError
 	}
@@ -212,11 +242,13 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	var code int
 	if preview {
 		code = a.runPlan(ctx, m, command, format, strict, cfg.SafetyExceptions)
+	} else if command == "status" {
+		code = a.runStatus(ctx, m, verbose, format)
 	} else {
 		code = a.executeDatabaseCommand(ctx, command, m)
 	}
 	if err := m.Close(); err != nil {
-		writef(a.stderr, "close database: %v\n", err)
+		a.databaseError("close database", err)
 
 		return exitError
 	}
@@ -251,25 +283,10 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 		report, err := m.Redo(ctx)
 
 		return a.printReport("redo", report, err)
-	case "status":
-		rows, err := m.Status(ctx)
-		if err != nil {
-			writef(a.stderr, "status failed: %v\n", err)
-
-			return exitError
-		}
-
-		if err := a.printStatus(rows); err != nil {
-			writef(a.stderr, "print status: %v\n", err)
-
-			return exitError
-		}
-
-		return exitSuccess
 	case "dbversion":
 		version, err := m.DBVersion(ctx)
 		if err != nil {
-			writef(a.stderr, "dbversion failed: %v\n", err)
+			a.databaseError("dbversion failed", err)
 
 			return exitError
 		}
@@ -285,17 +302,19 @@ func (a app) executeDatabaseCommand(ctx context.Context, command string, m migra
 }
 
 func (a app) printReport(command string, report holgut.Report, err error) int {
-	if err != nil {
-		writef(a.stderr, "%s failed: %v\n", command, err)
-
-		return exitError
+	for _, migration := range report.RolledBack {
+		writef(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
 	}
-
 	for _, migration := range report.Applied {
 		writef(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
 	}
-	for _, migration := range report.RolledBack {
-		writef(a.stdout, "rolled back %s %s\n", migration.Version, migration.Name)
+	if err != nil {
+		if a.logger != nil && report.RunID != "" {
+			a.logger = a.logger.With("run_id", report.RunID)
+		}
+		a.databaseError(command+" failed", err)
+
+		return exitError
 	}
 
 	if len(report.Applied) == 0 && len(report.RolledBack) == 0 {
@@ -339,7 +358,7 @@ func (a app) printUsage() {
   holgut up [flags] [--dry-run [--format text|json] [--strict]]
   holgut down [flags]
   holgut redo [flags]
-  holgut status [flags]
+  holgut status [flags] [--verbose] [--format text|json]
   holgut dbversion [flags]
 
 Flags:
@@ -351,6 +370,13 @@ Flags:
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
   --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
+
+Migration audit (up, down, redo):
+  --log-format <text|json>        structured logs on stderr, default text
+  --actor <name>                  deployment identity, defaults to database role
+  --environment <name>            public environment label
+  --git-sha <sha>                 deployment revision
+  --trace-id <id>                 trace correlation label
 
 Validation and planning:
   --dry-run                       preview up without applying migrations

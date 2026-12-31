@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
@@ -18,8 +21,9 @@ var (
 )
 
 type txStore struct {
-	tx    *sql.Tx
-	table string
+	tx     *sql.Tx
+	table  string
+	events string
 }
 
 func (s *writer) WithTx(ctx context.Context, fn func(context.Context, engine.TxStore) error) (err error) {
@@ -34,16 +38,21 @@ func (s *writer) WithTx(ctx context.Context, fn func(context.Context, engine.TxS
 			return
 		}
 
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && err == nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			err = fmt.Errorf("rollback transaction: %w", rollbackErr)
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, audit.ErrOutcomeUnknown, fmt.Errorf("rollback transaction: %w", rollbackErr))
 		}
 	}()
 
-	if err := fn(ctx, &txStore{tx: tx, table: s.table}); err != nil {
+	if err := fn(ctx, &txStore{tx: tx, table: s.table, events: s.events}); err != nil {
 		return err
 	}
 
 	if err := tx.Commit(); err != nil {
+		var server *pgconn.PgError
+		rejected := errors.Is(err, pgx.ErrTxCommitRollback) || (errors.As(err, &server) && server.Severity == "ERROR")
+		if !rejected {
+			err = errors.Join(audit.ErrOutcomeUnknown, err)
+		}
 		return fmt.Errorf("commit transaction: %w", err)
 	}
 
@@ -125,7 +134,7 @@ ON CONFLICT (version) DO UPDATE SET
 func (s *writer) MarkFailed(
 	ctx context.Context,
 	migration domain.Migration,
-	cause error,
+	errorCode string,
 	duration time.Duration,
 ) error {
 	// A failed Down or a lost commit acknowledgement must not erase an applied version.
@@ -145,11 +154,6 @@ ON CONFLICT (version) DO UPDATE SET
 WHERE history.status <> 'applied';
 `
 
-	message := ""
-	if cause != nil {
-		message = cause.Error()
-	}
-
 	if _, err := s.db.ExecContext(
 		ctx,
 		fmt.Sprintf(query, s.table),
@@ -159,7 +163,7 @@ WHERE history.status <> 'applied';
 		string(domain.StatusFailed),
 		time.Now().UTC(),
 		duration.Milliseconds(),
-		message,
+		audit.SafeStoredCode(errorCode),
 	); err != nil {
 		return fmt.Errorf("mark migration failed: %w", err)
 	}

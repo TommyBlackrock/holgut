@@ -177,6 +177,16 @@ func TestPostgresPreflightRestrictedRole(t *testing.T) {
 	exec("GRANT INSERT ON holgut_schema_migrations TO " + role)
 	requireWriteIssue(t, ctx, m, "UPDATE")
 	exec("GRANT UPDATE ON holgut_schema_migrations TO " + role)
+	requireWriteIssue(t, ctx, m, "migration events")
+	// A4 installations have history but no audit table yet. Simulate the
+	// upgrade without changing any of the rows or grants on the history table.
+	exec("ALTER TABLE holgut_migration_events RENAME TO archived_events")
+	requireWriteIssue(t, ctx, m, "CREATE")
+	if _, err := m.StatusVerbose(ctx); err != nil {
+		t.Fatalf("read-only status on old history: %v", err)
+	}
+	exec("ALTER TABLE archived_events RENAME TO holgut_migration_events")
+	exec("GRANT SELECT, INSERT ON holgut_migration_events TO " + role)
 	if _, err := m.Preflight(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -232,6 +242,12 @@ func TestPostgresPreflightPinsHistoryAcrossSearchPathChanges(t *testing.T) {
 	}
 	if n := tableRowCount(ctx, t, db, other, "holgut_schema_migrations"); n != 0 {
 		t.Fatalf("migration redirected %d history rows", n)
+	}
+	if n := tableRowCount(ctx, t, db, other, "holgut_migration_events"); n != 0 {
+		t.Fatalf("migration redirected %d audit rows", n)
+	}
+	if n := tableRowCount(ctx, t, db, target, "holgut_migration_events"); n != 4 {
+		t.Fatalf("audit rows in target: %d", n)
 	}
 }
 

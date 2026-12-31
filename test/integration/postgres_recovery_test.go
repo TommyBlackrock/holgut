@@ -151,6 +151,9 @@ func TestPostgresLostLockSessionStopsMigration(t *testing.T) {
 	if tableExists(ctx, t, db, schema, goSmokeTable) || tableRowCount(ctx, t, db, schema, "holgut_schema_migrations") != 0 {
 		t.Fatal("lost session committed changes or wrote history from another connection")
 	}
+	if events := readAudit(t, db); len(events) != 1 || events[0].Result != "started" {
+		t.Fatalf("lost session should leave an unmatched start: %+v", events)
+	}
 	disconnect = false
 	retry, err := m.Up(ctx)
 	if err != nil {

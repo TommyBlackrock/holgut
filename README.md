@@ -20,6 +20,7 @@ Current scope:
 - `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Migration checksums.
+- Append-only migration attempt events and structured text or JSON logs.
 - UTF-8 validation for SQL migration files, enabled by default.
 - UTC timestamps in public status output.
 
@@ -281,9 +282,10 @@ Without assertions, Holgut uses the current database and first usable schema.
 
 | Target | Required access for Holgut |
 | --- | --- |
-| Schema without history | `USAGE` and `CREATE` on the schema |
+| Missing history or audit table | `USAGE` and `CREATE` on the schema to initialize the missing tables |
 | Existing history | Schema `USAGE` and `SELECT`, `INSERT`, `UPDATE` on `holgut_schema_migrations` |
-| Read-only commands | Schema `USAGE` and permission to read existing history |
+| Existing audit table | `SELECT` and `INSERT` on `holgut_migration_events`; no update or delete grant needed |
+| Read-only commands | Schema `USAGE` and permission to read existing history; `status --verbose` also reads existing audit events |
 
 Preflight checks the session's default read-only mode, recovery state, history
 column types and nullability, and a usable unique key on `version`. An unusable
@@ -461,7 +463,7 @@ holgut preflight [flags] [--format text|json] [--strict]
 holgut up [flags] [--dry-run [--format text|json] [--strict]]
 holgut down [flags]
 holgut redo [flags]
-holgut status [flags]
+holgut status [flags] [--verbose] [--format text|json]
 holgut dbversion [flags]
 ```
 
@@ -532,7 +534,7 @@ The state table tracks:
 - apply timestamp;
 - update timestamp;
 - duration;
-- last error message.
+- last error code for new failures (older rows may contain error messages).
 
 The `status` command merges filesystem migrations and database records. It can report pending,
 applied, failed, rolled back, changed, and orphaned migrations.
@@ -543,6 +545,71 @@ The same rule applies to the first step of `redo`. If the rollback succeeds but 
 the migration fails and rolls back, the migration is marked failed and can be retried with `up`.
 
 All public status timestamps are formatted in UTC.
+
+## Migration Audit
+
+`holgut_schema_migrations` stores the current state. Holgut only appends to
+`holgut_migration_events`, in the same schema. Each actual attempt to run an
+SQL or Go migration gets a start event and, when the outcome is known and
+the session is available, a terminal event. A no-op, a rejected plan and
+read-only commands do not record attempts.
+
+```bash
+holgut up --config holgut.yaml --log-format=json --actor release-ci --environment staging
+holgut status --config holgut.yaml --verbose
+holgut status --config holgut.yaml --verbose --format=json
+```
+
+The CLI writes structured attempt logs to stderr (text by default); stdout
+reports committed steps in execution order, including partial progress on
+failure. `up`, `down` and `redo` accept `--actor`, `--environment`, `--trace-id`
+and `--git-sha`. Labels are public identifiers, not authenticated identities.
+They accept 1-128 ASCII letters, digits or `_.@+-`; the Git revision accepts
+7-64 hexadecimal characters and defaults to the Holgut build revision when
+available. The actor defaults to the PostgreSQL role, which is also recorded
+separately. The host is the server address or `local` for Unix sockets.
+Use non-sensitive labels and migration names. Holgut logs neither the DSN
+nor SQL bodies, arguments or raw callback errors. New failure records store
+a SQLSTATE or a safe category. Treat errors returned by the Go API as private.
+
+Each command has one `run_id`. Attempts are numbered per version and direction
+across runs. A successful `redo` records two pairs: down, then up. Inspect all
+events for a run in the target schema using a bound parameter:
+
+```sql
+SELECT event_id, occurred_at, migration_version, direction, attempt, result,
+       version_before, version_after, duration_ms, error_code
+FROM holgut_migration_events
+WHERE run_id = $1
+ORDER BY event_id;
+```
+
+- `started` commits before the migration begins. If it cannot be written,
+  Holgut does not execute the migration.
+- `succeeded` commits in the same transaction as the migration and state
+  change. Failure to append it rolls back those changes.
+- `failed` is recorded after rollback, independently of the current state.
+  For example, a failed down can leave a version applied. If the failure
+  event cannot be written, Holgut returns both errors to the caller.
+- A start without a terminal event can mean a running migration, an
+  interruption or failed audit delivery. If commit acknowledgement is lost,
+  Holgut does not assume rollback. Check the run, version history and actual
+  database objects before retrying. Do not treat an unmatched start as failure.
+
+Verbose status reads the last event per version in the same snapshot as the
+current state. JSON status uses `schema_version: 1`; `latest_event` is omitted
+without `--verbose` or when there is no matching event. In Go, use
+`Migrator.StatusVerbose(ctx)`, `StatusRow.LatestEvent` and `Report.RunID`.
+`Options.Logger` accepts a `*slog.Logger`; nil disables library logging, not
+database events. Check `errors.Is(err, holgut.ErrOutcomeUnknown)` before retrying.
+
+**Upgrading:** run `preflight` first. The next write command creates missing
+tables under the advisory lock, without backfilling events or changing past
+versions. For restricted deployments, have the schema owner initialize the
+tables first and grant the deployment role the access listed above. Keep
+table ownership separate from the deployment role. Holgut does not prune
+events; plan storage and archival accordingly. A database owner can modify
+the table. This is not a tamper-proof or independently stored audit trail.
 
 ## Development
 

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/adapter/postgres"
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/TommyBlackrock/holgut/internal/source"
@@ -29,13 +31,19 @@ var (
 	ErrTransactionControl = sqlsafety.ErrTransactionControl
 	// ErrPreflight identifies a target unsuitable for Holgut's migration history.
 	ErrPreflight = engine.ErrPreflight
+	// ErrOutcomeUnknown requires checking history before retrying a lost commit.
+	ErrOutcomeUnknown = audit.ErrOutcomeUnknown
 	// Plan and Up apply the same migration history checks.
 	ErrChangedMigration    = engine.ErrChangedMigration
 	ErrOrphanedMigration   = engine.ErrOrphanedMigration
 	ErrOutOfOrderMigration = engine.ErrOutOfOrderMigration
+	ErrNoAppliedMigrations = engine.ErrNoAppliedMigrations
 )
 
 type Options struct {
+	// Optional public labels for audit events. Logger receives structured events.
+	Actor, Environment, GitSHA, TraceID string
+	Logger                              *slog.Logger
 	// Optional exact names checked before reading or creating migration history.
 	ExpectedDatabase string
 	ExpectedSchema   string
@@ -115,12 +123,18 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 
 	opts = opts.withDefaults()
 
+	metadata, err := (audit.Metadata{
+		Actor: opts.Actor, Environment: opts.Environment, GitSHA: opts.GitSHA, TraceID: opts.TraceID,
+	}).Resolve()
+	if err != nil {
+		return nil, err
+	}
 	expected := postgres.Target{Database: opts.ExpectedDatabase, Schema: opts.ExpectedSchema}
 	store := postgres.NewStore(db, expected)
 	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout, expected)
 
 	return &Migrator{
-		engine: engine.New(migrationSource, store, locker),
+		engine: engine.New(migrationSource, store, locker).WithAudit(metadata, opts.Logger),
 	}, nil
 }
 
@@ -188,6 +202,19 @@ func (m *Migrator) Status(ctx context.Context) ([]StatusRow, error) {
 		return nil, err
 	}
 
+	return publicStatusRows(rows), nil
+}
+
+// StatusVerbose reads current state and the most recent attempt per version
+// in one snapshot. Old installations may have no audit events yet.
+func (m *Migrator) StatusVerbose(ctx context.Context) ([]StatusRow, error) {
+	if m == nil || m.engine == nil {
+		return nil, ErrNilMigrator
+	}
+	rows, err := m.engine.StatusVerbose(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return publicStatusRows(rows), nil
 }
 

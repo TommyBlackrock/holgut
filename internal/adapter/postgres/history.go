@@ -16,6 +16,10 @@ func historyTable(schema string) string {
 	return pgx.Identifier{schema, "holgut_schema_migrations"}.Sanitize()
 }
 
+func eventsTable(schema string) string {
+	return pgx.Identifier{schema, "holgut_migration_events"}.Sanitize()
+}
+
 func (s *Store) ReadHistory(ctx context.Context) (engine.History, error) {
 	return s.readSnapshot(ctx, func(tx *sql.Tx, h *engine.History) error {
 		var err error
@@ -57,6 +61,12 @@ SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
        current_user, pg_catalog.current_setting('default_transaction_read_only')::boolean
                      OR pg_catalog.pg_is_in_recovery(),
        COALESCE(pg_catalog.has_schema_privilege(n.oid, 'CREATE'), false),
+       COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()), 'local'),
+       events.oid IS NOT NULL,
+       COALESCE(events.relkind = 'r' AND events.relpersistence = 'p'
+                AND NOT pg_catalog.row_security_active(events.oid), false),
+       COALESCE(pg_catalog.has_table_privilege(events.oid, 'SELECT'), false),
+       COALESCE(pg_catalog.has_table_privilege(events.oid, 'INSERT'), false),
        COALESCE(h.relkind::text, ''), COALESCE(pg_catalog.row_security_active(h.oid), false),
        COALESCE(h.relpersistence = 'p', false),
        attrs.can_insert, attrs.can_update, attrs.invalid_column,
@@ -72,6 +82,8 @@ SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
        )
 FROM (SELECT pg_catalog.current_schema() AS name) AS target
 LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = target.name
+LEFT JOIN pg_catalog.pg_class AS events
+    ON events.relnamespace = n.oid AND events.relname = 'holgut_migration_events'
 LEFT JOIN pg_catalog.pg_class AS h
     ON h.relnamespace = n.oid AND h.relname = 'holgut_schema_migrations'
 LEFT JOIN LATERAL (
@@ -107,8 +119,10 @@ type Target struct {
 func (expected Target) inspect(ctx context.Context, db targetReader) (history engine.History, err error) {
 	var path, kind, invalidColumn string
 	var filtered, readOnly, canCreate, permanent, canInsert, canUpdate, versionKey bool
+	var readEvents, insertEvents bool
 	err = db.QueryRowContext(ctx, targetSQL).Scan(
 		&history.Database, &history.Schema, &path, &history.Role, &readOnly, &canCreate,
+		&history.Host, &history.HasEvents, &history.ValidEvents, &readEvents, &insertEvents,
 		&kind, &filtered, &permanent, &canInsert, &canUpdate, &invalidColumn, &versionKey, &history.UntrackedSchema,
 	)
 	if err != nil {
@@ -118,10 +132,10 @@ func (expected Target) inspect(ctx context.Context, db targetReader) (history en
 		return history, fmt.Errorf("%w: no usable target schema in search_path for role %q", engine.ErrPreflight, history.Role)
 	}
 	if expected.Database != "" && history.Database != expected.Database {
-		return history, fmt.Errorf("%w: expected database %q, got %q", engine.ErrPreflight, expected.Database, history.Database)
+		return history, &engine.TargetError{Kind: "database", Expected: expected.Database, Actual: history.Database}
 	}
 	if expected.Schema != "" && history.Schema != expected.Schema {
-		return history, fmt.Errorf("%w: expected schema %q, got %q", engine.ErrPreflight, expected.Schema, history.Schema)
+		return history, &engine.TargetError{Kind: "schema", Expected: expected.Schema, Actual: history.Schema}
 	}
 	if strings.HasPrefix(history.Schema, "pg_") || history.Schema == "information_schema" {
 		return history, fmt.Errorf("%w: cannot use system or temporary schema %q", engine.ErrPreflight, history.Schema)
@@ -131,6 +145,14 @@ func (expected Target) inspect(ctx context.Context, db targetReader) (history en
 	}
 	if readOnly {
 		history.WriteIssues = append(history.WriteIssues, "read-only PostgreSQL session")
+	}
+	switch {
+	case !history.HasEvents && !canCreate:
+		history.WriteIssues = append(history.WriteIssues, "missing CREATE on schema for migration events")
+	case history.HasEvents && !history.ValidEvents:
+		history.WriteIssues = append(history.WriteIssues, "migration events require a permanent table without active row-level security")
+	case history.HasEvents && (!readEvents || !insertEvents):
+		history.WriteIssues = append(history.WriteIssues, "migration events require SELECT and INSERT")
 	}
 	if kind == "" {
 		if !canCreate {

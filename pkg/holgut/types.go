@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/audit"
 )
 
 type MigrationType string
@@ -43,12 +45,18 @@ type MigrationSummary struct {
 }
 
 type Report struct {
+	RunID      string
 	Planned    []MigrationSummary
 	Applied    []MigrationSummary
 	RolledBack []MigrationSummary
 }
 
+// AuditEvent is the last recorded event, not the current migration state.
+type AuditEvent = audit.Event
+
 type StatusRow struct {
+	Checksum     string
+	LatestEvent  *AuditEvent
 	Version      string
 	Name         string
 	Status       Status

@@ -11,11 +11,25 @@ import (
 
 var ErrPreflight = errors.New("migration target failed preflight")
 
+// TargetError describes an assertion, never a driver error or connection string.
+type TargetError struct {
+	Kind, Expected, Actual string
+}
+
+func (e *TargetError) Error() string {
+	return fmt.Sprintf("%s: expected %s %q, got %q", ErrPreflight, e.Kind, e.Expected, e.Actual)
+}
+
+func (*TargetError) Unwrap() error { return ErrPreflight }
+
 // History describes one consistent read of the target and its applied versions.
 type History struct {
 	Database        string
 	Schema          string
 	Role            string
+	Host            string
+	HasEvents       bool
+	ValidEvents     bool
 	SearchPath      []string
 	HasHistory      bool
 	UntrackedSchema bool

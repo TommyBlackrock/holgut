@@ -131,8 +131,8 @@ func TestPostgresMarkFailedRespectsCommittedVersion(t *testing.T) {
 	}
 
 	// Both inserting and updating a failed attempt must remain possible.
-	for _, message := range []string{"first failure", "second failure"} {
-		if err := writer.MarkFailed(ctx, attempt, errors.New(message), time.Second); err != nil {
+	for _, message := range []string{"23505", "22012"} {
+		if err := writer.MarkFailed(ctx, attempt, message, time.Second); err != nil {
 			t.Fatal(err)
 		}
 		rows, err := store.AllVersions(ctx)
@@ -153,7 +153,7 @@ func TestPostgresMarkFailedRespectsCommittedVersion(t *testing.T) {
 	}
 	assertMigrationState(ctx, t, m, goSmokeVersion, holgut.StatusApplied, goSmokeVersion)
 	before := historyRow(ctx, t, db, goSmokeVersion)
-	if err := writer.MarkFailed(ctx, attempt, errors.New("late failure"), time.Second); err != nil {
+	if err := writer.MarkFailed(ctx, attempt, "MIGRATION_ERROR", time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if after := historyRow(ctx, t, db, goSmokeVersion); after != before {

@@ -96,8 +96,8 @@ func TestPlanFailures(t *testing.T) {
 		m    fakeMigrator
 		want string
 	}{
-		{"read", fakeMigrator{planErr: errors.New("unavailable")}, "plan failed: unavailable\n"},
-		{"close", fakeMigrator{plan: samplePlan(), closeErr: errors.New("close")}, "close database: close\n"},
+		{"read", fakeMigrator{planErr: errors.New("unavailable")}, "plan failed: MIGRATION_ERROR\n"},
+		{"close", fakeMigrator{plan: samplePlan(), closeErr: errors.New("close")}, "close database: MIGRATION_ERROR\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out, diag := runPreview(t, &tc.m, "up", "--dry-run")
