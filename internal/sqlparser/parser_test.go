@@ -45,11 +45,52 @@ func TestParseNormalizesCRLF(t *testing.T) {
 	}
 }
 
+func TestParseIgnoresDirectiveExamples(t *testing.T) {
+	for _, sql := range []string{
+		"/* example /* nested */\n-- +holgut Down\n*/ SELECT 1;",
+		"SELECT $body$\n-- +holgut Down\n$body$;",
+		"SELECT $$\n-- +holgut Down\n$$;",
+		"SELECT 'it''s\n-- +holgut Down\ntext';",
+		"SELECT E'it\\'s\n-- +holgut Down\ntext';",
+		"SELECT \"a\n-- +holgut Down\nb\";",
+	} {
+		got, err := Parse("-- +holgut Up\n" + sql + "\n-- +holgut Down\nSELECT 2;")
+		if err != nil || got.Up != sql || got.Down != "SELECT 2;" {
+			t.Errorf("Parse(%q) = %+v, %v", sql, got, err)
+		}
+	}
+}
+
+func TestInspectUnterminatedConstructs(t *testing.T) {
+	for _, sql := range []string{"/* unfinished", "SELECT 'unfinished", "SELECT $tag$unfinished", "SELECT \"unfinished"} {
+		_, problems := Inspect("-- +holgut Up\nSELECT 1;\n-- +holgut Down\n" + sql)
+		if len(problems) == 0 || problems[len(problems)-1].Code != "HG_UNTERMINATED" {
+			t.Errorf("Inspect(%q) = %v, want unterminated quote or comment", sql, problems)
+		}
+	}
+}
+
+func TestParseCommentsBeforeUp(t *testing.T) {
+	const sql = "/* examples:\n-- +holgut Down\n*/\n-- notes\n-- +holgut Up\nSELECT a$tag$;\n-- +holgut Down\nSELECT 2;"
+	got, err := Parse(sql)
+	if err != nil || got.Up != "SELECT a$tag$;" || got.Down != "SELECT 2;" {
+		t.Fatalf("Parse() = %+v, %v", got, err)
+	}
+}
+
 func TestParseInvalidFormat(t *testing.T) {
 	tests := []struct {
 		name  string
 		input string
 	}{
+		{
+			name:  "only comments in up",
+			input: "-- +holgut Up\n-- TODO\n/* outer /* nested */ */\n-- +holgut Down\nSELECT 1;",
+		},
+		{
+			name:  "empty statements in down",
+			input: "-- +holgut Up\nSELECT 1;\n-- +holgut Down\n; /* TODO */ ;",
+		},
 		{
 			name:  "missing up directive",
 			input: "SELECT 1;",

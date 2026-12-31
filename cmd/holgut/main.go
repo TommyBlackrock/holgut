@@ -82,6 +82,8 @@ func (a app) run(ctx context.Context, args []string) int {
 	switch command {
 	case "create":
 		return a.runCreate(commandArgs)
+	case "validate":
+		return a.runValidate(ctx, commandArgs)
 	case "up", "down", "redo", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
@@ -282,6 +284,7 @@ func (a app) printStatus(rows []holgut.StatusRow) error {
 func (a app) printUsage() {
 	writeln(a.stderr, `Usage:
   holgut create [flags] <name>
+  holgut validate [flags] [--format text|json] [--strict]
   holgut up [flags]
   holgut down [flags]
   holgut redo [flags]
@@ -294,7 +297,11 @@ Flags:
   --dir <path>                    migrations directory, default ./migrations
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
-  --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s`)
+  --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
+
+Offline validation:
+  --format <text|json>            validation output, default text
+  --strict                        fail on warnings as well as errors`)
 }
 
 func writef(writer io.Writer, format string, args ...any) {

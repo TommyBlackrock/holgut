@@ -58,6 +58,8 @@ type LoadOptions struct {
 	Args       []string
 	RequireDSN bool
 	LookupEnv  func(string) (string, bool)
+	// RegisterFlags adds command-specific flags to the shared parser.
+	RegisterFlags func(*flag.FlagSet)
 }
 
 type fileConfig struct {
@@ -85,7 +87,7 @@ func Load(opts LoadOptions) (Config, []string, error) {
 		lookupEnv = os.LookupEnv
 	}
 
-	values, rest, err := parseFlags(opts.Args)
+	values, rest, err := parseFlags(opts)
 	if err != nil {
 		return Config{}, nil, err
 	}
@@ -118,7 +120,7 @@ func defaultConfig() Config {
 	}
 }
 
-func parseFlags(args []string) (flagValues, []string, error) {
+func parseFlags(opts LoadOptions) (flagValues, []string, error) {
 	values := flagValues{
 		visited: make(map[string]struct{}),
 	}
@@ -133,7 +135,10 @@ func parseFlags(args []string) (flagValues, []string, error) {
 	values.advisoryLockTimeout = fs.String("advisory-lock-timeout", "", "advisory lock wait timeout")
 	values.validateUTF8 = fs.Bool("validate-utf8", true, "validate SQL migration files as UTF-8")
 
-	if err := fs.Parse(args); err != nil {
+	if opts.RegisterFlags != nil {
+		opts.RegisterFlags(fs)
+	}
+	if err := fs.Parse(opts.Args); err != nil {
 		return flagValues{}, nil, fmt.Errorf("parse flags: %w", err)
 	}
 

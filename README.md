@@ -17,7 +17,7 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `up`, `down`, `redo`, `status`, `dbversion`, and `create` commands.
+- `create`, `validate`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Migration checksums.
 - UTF-8 validation for SQL migration files, enabled by default.
@@ -98,6 +98,12 @@ CREATE TABLE users (
 DROP TABLE users;
 ```
 
+Check the completed file without connecting to a database:
+
+```bash
+go run ./cmd/holgut validate --dir ./migrations
+```
+
 Apply migrations:
 
 ```bash
@@ -166,6 +172,53 @@ go run ./cmd/holgut up --dsn "$DB_DSN" --dir ./migrations --validate-utf8=false
 ```
 
 NUL bytes are always rejected.
+
+## Offline Validation
+
+```bash
+holgut validate --dir ./migrations
+holgut validate --dir ./migrations --format json --strict
+```
+
+`validate` reads the same top-level `.sql` files as `up`. It never connects to a
+database, executes SQL, or writes migration files. No DSN is required. It checks
+the 14-digit filename prefix, duplicate versions, UTF-8 (unless disabled), NUL
+bytes, and the presence, order, and contents of the two sections.
+
+`create` produces a draft. Fill in both sections before validation or execution.
+Comments and empty statements alone do not count as SQL. Comments before `Up`
+are allowed, but SQL is not. A directive must occupy its own line outside
+quoted strings, quoted identifiers, dollar-quoted bodies, and block comments.
+
+Text (default) and JSON list findings in path, line, column, and code order.
+Line and column numbers start at 1. JSON writes one report to stdout, including
+when validation fails. For example, an empty directory produces:
+
+```json
+{
+  "files": 0,
+  "errors": 0,
+  "warnings": 1,
+  "findings": [
+    {
+      "path": "./migrations",
+      "line": 1,
+      "column": 1,
+      "code": "HG_NO_FILES",
+      "severity": "warn",
+      "message": "no .sql migration files found"
+    }
+  ]
+}
+```
+
+Use the built binary in CI to preserve exit codes. Warnings alone return
+`0` unless `--strict` is set. Validation errors, unreadable directories, and
+strict-mode warnings return `1`. Invalid arguments or configuration return
+`2` with a diagnostic on stderr. Strict mode does not change the report.
+
+This is a structural check, not a PostgreSQL syntax checker. It does not assess
+destructive SQL or compare files against applied checksums and database history.
 
 ## Go Migrations
 
@@ -266,6 +319,7 @@ Environment variables in string fields are expanded with `$VAR` syntax.
 
 ```text
 holgut create [flags] <name>
+holgut validate [flags] [--format text|json] [--strict]
 holgut up [flags]
 holgut down [flags]
 holgut redo [flags]
@@ -288,7 +342,7 @@ Exit codes:
 
 ```text
 0   success
-1   execution error
+1   execution or validation error, or a warning with validate --strict
 2   usage or configuration error
 ```
 
@@ -394,7 +448,7 @@ internal/config             CLI configuration loader
 internal/domain             Core domain types
 internal/engine             Migration planning and execution engine
 internal/generator          Migration file generator
-internal/source             SQL and Go migration sources
+internal/source             SQL and Go migration sources, offline SQL validation
 internal/sqlparser          SQL migration section parser
 pkg/holgut                  Public Go API
 test/integration            PostgreSQL integration tests

@@ -1,0 +1,78 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+
+	"github.com/TommyBlackrock/holgut/internal/config"
+	"github.com/TommyBlackrock/holgut/internal/source"
+)
+
+func (a app) runValidate(ctx context.Context, args []string) int {
+	if len(args) == 1 && args[0] == "help" {
+		a.printUsage()
+		return exitSuccess
+	}
+
+	var format string
+	var strict bool
+	cfg, rest, err := config.Load(config.LoadOptions{
+		Args:      args,
+		LookupEnv: a.lookupEnv,
+		RegisterFlags: func(fs *flag.FlagSet) {
+			fs.StringVar(&format, "format", "text", "validation output: text or json")
+			fs.BoolVar(&strict, "strict", false, "fail on warnings")
+		},
+	})
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		a.printUsage()
+		return exitSuccess
+	case err != nil:
+		writef(a.stderr, "config error: %v\n", err)
+		return exitUsage
+	case len(rest) != 0:
+		writeln(a.stderr, "usage error: validate does not accept positional arguments")
+		return exitUsage
+	case format != "text" && format != "json":
+		writeln(a.stderr, "usage error: --format must be text or json")
+		return exitUsage
+	case cfg.MigrationsType != config.MigrationTypeSQL:
+		writeln(a.stderr, "usage error: validate supports only SQL migrations")
+		return exitUsage
+	case cfg.MigrationsDir == "":
+		writeln(a.stderr, "usage error: migrations directory must not be empty")
+		return exitUsage
+	}
+
+	report, err := source.NewSQL(cfg.MigrationsDir, !cfg.ValidateUTF8).Validate(ctx)
+	if err != nil {
+		writef(a.stderr, "validate: %v\n", err)
+		return exitError
+	}
+	if err := writeValidation(a.stdout, format, report); err != nil {
+		writef(a.stderr, "write validation report: %v\n", err)
+		return exitError
+	}
+	if report.Errors > 0 || strict && report.Warnings > 0 {
+		return exitError
+	}
+	return exitSuccess
+}
+
+func writeValidation(w io.Writer, format string, report source.ValidationReport) error {
+	if format == "json" {
+		return json.NewEncoder(w).Encode(report)
+	}
+	for _, finding := range report.Findings {
+		if _, err := fmt.Fprintln(w, finding); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "files: %d, errors: %d, warnings: %d\n", report.Files, report.Errors, report.Warnings)
+	return err
+}

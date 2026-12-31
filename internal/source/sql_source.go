@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -40,108 +39,134 @@ func NewSQL(dir string, allowNonUTF8 bool) *SQLSource {
 }
 
 func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return nil, fmt.Errorf("read migrations dir: %w", err)
-	}
-
-	migrations := make([]domain.Migration, 0, len(entries))
-	seenVersions := make(map[string]string)
-
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	migrations := make([]domain.Migration, 0)
+	err := s.walk(ctx, func(file sqlFile) error {
+		if len(file.problems) > 0 {
+			return file.problems[0]
 		}
-
-		if entry.IsDir() {
-			continue
-		}
-
-		filename := entry.Name()
-		if !strings.HasSuffix(filename, ".sql") {
-			continue
-		}
-
-		version, name, err := parseSQLFilename(filename)
-		if err != nil {
-			return nil, fmt.Errorf("parse migration filename %q: %w", filename, err)
-		}
-
-		if previousName, ok := seenVersions[version]; ok {
-			return nil, fmt.Errorf(
-				"%w: duplicate. version %q in %q and %q",
-				ErrInvalidMigrationFilename,
-				version,
-				previousName,
-				filename,
-			)
-		}
-		seenVersions[version] = filename
-
-		migration, err := s.loadMigration(filepath.Join(s.dir, filename), version, name)
-		if err != nil {
-			return nil, err
-		}
-
-		migrations = append(migrations, migration)
-	}
-
-	sort.Slice(migrations, func(i, j int) bool {
-		return migrations[i].Version < migrations[j].Version
+		sum := sha256.Sum256(file.data)
+		migrations = append(migrations, domain.Migration{
+			Version:  file.version,
+			Name:     file.name,
+			Type:     domain.MigrationTypeSQL,
+			Checksum: hex.EncodeToString(sum[:]),
+			UpSQL:    file.sections.Up,
+			DownSQL:  file.sections.Down,
+		})
+		return nil
 	})
-
+	if err != nil {
+		return nil, err
+	}
 	return migrations, nil
 }
 
-func (s *SQLSource) loadMigration(path, version, name string) (domain.Migration, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return domain.Migration{}, fmt.Errorf("read migration file %q: %w", path, err)
-	}
-
-	if bytes.Contains(data, []byte{0}) {
-		return domain.Migration{}, fmt.Errorf(
-			"%w: %q contains NUL byte",
-			ErrInvalidMigrationFile,
-			path,
-		)
-	}
-
-	if !s.allowNonUTF8 && !utf8.Valid(data) {
-		return domain.Migration{}, fmt.Errorf(
-			"%w: %q is not valid UTF-8",
-			ErrInvalidMigrationFile,
-			path,
-		)
-	}
-
-	parseData := bytes.TrimPrefix(data, bomPrefix) // Remove BOM if present
-
-	sections, err := sqlparser.Parse(string(parseData))
-	if err != nil {
-		return domain.Migration{}, fmt.Errorf("parse migration file %q: %w", path, err)
-	}
-
-	sum := sha256.Sum256(data)
-
-	return domain.Migration{
-		Version:  version,
-		Name:     name,
-		Type:     domain.MigrationTypeSQL,
-		Checksum: hex.EncodeToString(sum[:]),
-		UpSQL:    sections.Up,
-		DownSQL:  sections.Down,
-	}, nil
+type sqlFile struct {
+	path, version, name string
+	data                []byte
+	sections            sqlparser.Sections
+	problems            []Finding
 }
 
-func parseSQLFilename(filename string) (version, name string, err error) {
-	matches := sqlFilenamePattern.FindStringSubmatch(filename)
-	if matches == nil {
-		return "", "", fmt.Errorf(
-			"%w: %q, expected <14-digit-version>_<name>.sql",
-			ErrInvalidMigrationFilename,
-			filename,
-		)
+func (f *sqlFile) problem(line, column int, code, message string, cause error) {
+	f.problems = append(f.problems, Finding{
+		Path: f.path, Line: line, Column: column, Code: code,
+		Severity: "error", Message: message, cause: cause,
+	})
+}
+
+// walk shares discovery and parsing between fail-fast execution and offline
+// validation. ReadDir orders filenames by their fixed-width version prefix.
+func (s *SQLSource) walk(ctx context.Context, visit func(sqlFile) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return matches[1], matches[2], nil
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return fmt.Errorf("read migrations dir: %w", err)
+	}
+	seen := make(map[string]string)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		filename := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(filename, ".sql") {
+			continue
+		}
+
+		file := sqlFile{path: filepath.Join(s.dir, filename)}
+		if match := sqlFilenamePattern.FindStringSubmatch(filename); match == nil {
+			file.problem(1, 1, "HG_FILENAME", "expected <14-digit-version>_<name>.sql", ErrInvalidMigrationFilename)
+		} else {
+			file.version, file.name = match[1], match[2]
+			if previous, ok := seen[file.version]; ok {
+				message := fmt.Sprintf("version %s is already used by %q", file.version, previous)
+				file.problem(1, 1, "HG_DUPLICATE_VERSION", message, ErrInvalidMigrationFilename)
+			} else {
+				seen[file.version] = filename
+			}
+		}
+
+		file.read(entry.Type(), s.allowNonUTF8)
+		if err := visit(file); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
+	// Follow file symlinks as before, but do not block on named pipes.
+	if mode&os.ModeSymlink != 0 {
+		info, err := os.Stat(f.path)
+		if err != nil {
+			f.problem(1, 1, "HG_READ_FILE", "cannot resolve migration file", err)
+			return
+		}
+		mode = info.Mode()
+	}
+	if !mode.IsRegular() {
+		f.problem(1, 1, "HG_FILE_TYPE", "expected a regular SQL file", ErrInvalidMigrationFile)
+		return
+	}
+	data, err := os.ReadFile(f.path)
+	if err != nil {
+		f.problem(1, 1, "HG_READ_FILE", "cannot read migration file", err)
+		return
+	}
+	f.data = data // Checksum includes any BOM and the original line endings.
+	body := bytes.TrimPrefix(data, bomPrefix)
+	if i := bytes.IndexByte(body, 0); i >= 0 {
+		line, column := position(body[:i])
+		f.problem(line, column, "HG_NUL", "NUL bytes are not allowed", ErrInvalidMigrationFile)
+	}
+	if !allowNonUTF8 {
+		if i := invalidUTF8Offset(body); i >= 0 {
+			line, column := position(body[:i])
+			f.problem(line, column, "HG_UTF8", "invalid UTF-8 encoding", ErrInvalidMigrationFile)
+		}
+	}
+	sections, problems := sqlparser.Inspect(string(body))
+	for _, p := range problems {
+		f.problem(p.Line, p.Column, p.Code, p.Message, p)
+	}
+	f.sections = sections
+}
+
+func invalidUTF8Offset(data []byte) int {
+	if !utf8.Valid(data) {
+		for i := 0; i < len(data); {
+			r, n := utf8.DecodeRune(data[i:])
+			if r == utf8.RuneError && n == 1 {
+				return i
+			}
+			i += n
+		}
+	}
+	return -1
+}
+
+func position(prefix []byte) (int, int) {
+	return bytes.Count(prefix, []byte{'\n'}) + 1, utf8.RuneCount(prefix[bytes.LastIndexByte(prefix, '\n')+1:]) + 1
 }
