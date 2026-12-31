@@ -12,6 +12,7 @@ import (
 )
 
 type attemptRun struct {
+	resume      *audit.Event
 	writer      Writer
 	logger      *slog.Logger
 	metadata    audit.Metadata
@@ -19,20 +20,60 @@ type attemptRun struct {
 }
 
 func (r attemptRun) step(ctx context.Context, m domain.Migration, direction domain.Direction, before, after string) error {
-	start, err := r.writer.AppendEvent(ctx, audit.Event{
+	began := time.Now()
+	start := audit.Event{
 		Metadata: r.metadata, RunID: r.id, Command: r.command,
 		Version: m.Version, Name: m.Name, Checksum: m.Checksum,
 		Direction: string(direction), Before: before, Result: audit.Started,
-	})
-	if err != nil {
-		return fmt.Errorf("record start of %s %s: %w", direction, m.Version, err)
+		NoTransaction: m.ConcurrentIndex != nil,
 	}
-	start.Log(ctx, r.logger)
-	began := time.Now()
+	var err error
+	if r.resume != nil {
+		if !start.NoTransaction || r.resume.Version != m.Version || r.resume.Before != before ||
+			r.resume.Checksum != m.Checksum || r.resume.Name != m.Name {
+			return audit.ErrRecoveryRequired
+		}
+		start = *r.resume
+		start.Metadata = r.metadata
+		if start.Actor == "" {
+			start.Actor = start.Role
+		}
+		// Reconcile from the catalog without replaying DDL. An invalid or
+		// mismatched index must leave the interrupted attempt open.
+		err = r.writer.CheckIndex(ctx, m, direction)
+		if err != nil && !errors.Is(err, audit.ErrNotApplied) {
+			return errors.Join(audit.ErrRecoveryRequired, err)
+		}
+	} else {
+		start, err = r.writer.AppendEvent(ctx, start)
+		if err != nil {
+			return fmt.Errorf("record start of %s %s: %w", direction, m.Version, err)
+		}
+		start.Log(ctx, r.logger)
+		if start.NoTransaction {
+			err = r.writer.ExecIndex(ctx, m, direction)
+		}
+	}
+	if err == nil {
+		err = r.complete(ctx, m, direction, start, after, began)
+		if err == nil {
+			return nil
+		}
+		if start.NoTransaction {
+			// The DDL is already durable even if recording success rolls back.
+			err = errors.Join(audit.ErrOutcomeUnknown, err)
+		}
+	}
+	return r.fail(ctx, m, direction, start, time.Since(began), err)
+}
+
+func (r attemptRun) complete(ctx context.Context, m domain.Migration, direction domain.Direction, start audit.Event, after string, began time.Time) error {
 	var success audit.Event
-	err = r.writer.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if err := tx.ExecMigration(ctx, m, direction); err != nil {
-			return err
+	err := r.writer.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
+		if !start.NoTransaction {
+			if err := tx.ExecMigration(ctx, m, direction); err != nil {
+				return err
+			}
 		}
 		duration := time.Since(began)
 		mark := tx.MarkApplied
@@ -51,14 +92,15 @@ func (r attemptRun) step(ctx context.Context, m domain.Migration, direction doma
 	})
 	if err == nil {
 		success.Log(ctx, r.logger)
-		return nil
 	}
+	return err
+}
 
+func (r attemptRun) fail(ctx context.Context, m domain.Migration, direction domain.Direction, start audit.Event, duration time.Duration, err error) error {
 	cause := fmt.Errorf("%s migration %s: %w", direction, m.Version, err)
 	if r.command == "redo" {
 		cause = fmt.Errorf("redo: %w", cause)
 	}
-	duration := time.Since(began)
 	finish := start
 	finish.DurationMS, finish.ErrorCode = duration.Milliseconds(), audit.ErrorCode(err)
 	finish.EventID = 0
@@ -72,7 +114,7 @@ func (r attemptRun) step(ctx context.Context, m domain.Migration, direction doma
 	// No pool checkout: both writes use the still locked session, even on cancellation.
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	finish.Result, finish.After = audit.Failed, before
+	finish.Result, finish.After = audit.Failed, start.Before
 	recorded, eventErr := r.writer.AppendEvent(cleanup, finish)
 	if eventErr != nil {
 		cause = errors.Join(cause, fmt.Errorf("record failed attempt: %w", eventErr))

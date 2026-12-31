@@ -20,6 +20,8 @@ type Store interface {
 	DBVersion(ctx context.Context) (string, error)
 	// Prepare checks the locked session and binds writes to its target schema.
 	Prepare(ctx context.Context) (Writer, error)
+	// PrepareResume must not create missing metadata on an unrelated database.
+	PrepareResume(ctx context.Context) (Writer, error)
 }
 
 type EventWriter interface {
@@ -28,6 +30,9 @@ type EventWriter interface {
 
 type Writer interface {
 	EventWriter
+	UnfinishedIndex(context.Context) (*audit.Event, error)
+	ExecIndex(context.Context, domain.Migration, domain.Direction) error
+	CheckIndex(context.Context, domain.Migration, domain.Direction) error
 	AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	WithTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	MarkFailed(

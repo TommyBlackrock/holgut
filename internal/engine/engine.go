@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"time"
 
@@ -16,11 +17,12 @@ import (
 const lockReleaseTimeout = 5 * time.Second
 
 type Engine struct {
-	metadata audit.Metadata
-	logger   *slog.Logger
-	source   Source
-	store    Store
-	locker   Locker
+	resumeRunID string
+	metadata    audit.Metadata
+	logger      *slog.Logger
+	source      Source
+	store       Store
+	locker      Locker
 }
 
 type Report struct {
@@ -40,6 +42,11 @@ func New(source Source, store Store, locker Locker) *Engine {
 
 func (e Engine) WithAudit(metadata audit.Metadata, logger *slog.Logger) *Engine {
 	e.metadata, e.logger = metadata, logger
+	return &e
+}
+
+func (e Engine) WithResumeRun(id string) *Engine {
+	e.resumeRunID = id
 	return &e
 }
 
@@ -73,7 +80,11 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		}
 	}()
 
-	writer, err := store.Prepare(ctx)
+	prepare := store.Prepare
+	if e.resumeRunID != "" {
+		prepare = store.PrepareResume
+	}
+	writer, err := prepare(ctx)
 	if err != nil {
 		return report, fmt.Errorf("prepare migration target: %w", err)
 	}
@@ -82,8 +93,18 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		return report, fmt.Errorf("list applied migrations: %w", err)
 	}
 
+	unfinished, err := writer.UnfinishedIndex(ctx)
+	if err != nil {
+		return report, fmt.Errorf("check interrupted index operation: %w", err)
+	}
 	report.RunID = rand.Text()
-	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command}
+	if unfinished != nil || e.resumeRunID != "" {
+		if unfinished == nil || e.resumeRunID == "" || unfinished.RunID != e.resumeRunID || unfinished.Direction != command {
+			return Report{}, audit.ErrRecoveryRequired
+		}
+		report.RunID = unfinished.RunID
+	}
+	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command, resume: unfinished}
 	var current, prior string
 	for _, record := range applied {
 		if record.Version > current {
@@ -93,9 +114,18 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		}
 	}
 	if command == "up" {
+		if unfinished != nil {
+			// Reconcile only this version. Later files may not be safe to run.
+			migrations = slices.DeleteFunc(slices.Clone(migrations), func(m domain.Migration) bool {
+				return m.Version > unfinished.Version
+			})
+		}
 		report.Planned, err = checkedPlanUp(migrations, applied)
 		if err != nil {
 			return report, err
+		}
+		if unfinished != nil && len(report.Planned) != 1 {
+			return report, audit.ErrRecoveryRequired
 		}
 		for _, migration := range report.Planned {
 			if err := run.step(ctx, migration, domain.DirectionUp, current, migration.Version); err != nil {
@@ -160,6 +190,18 @@ func (e *Engine) status(ctx context.Context, verbose bool) ([]domain.StatusRow, 
 	}
 
 	rows := buildStatusRows(migrations, records)
+	if verbose {
+		// An interrupted first Up may not have a history row or even a local file.
+		for version, event := range events {
+			if !event.NoTransaction || event.Result != audit.Started {
+				continue
+			}
+			i := sort.Search(len(rows), func(i int) bool { return rows[i].Version >= version })
+			if i == len(rows) || rows[i].Version != version {
+				rows = slices.Insert(rows, i, domain.StatusRow{Version: version, Name: event.Name, Checksum: event.Checksum, Status: domain.StatusOrphaned})
+			}
+		}
+	}
 	for i := range rows {
 		if event, ok := events[rows[i].Version]; ok {
 			rows[i].LatestEvent = &event

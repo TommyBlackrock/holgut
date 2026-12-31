@@ -187,8 +187,16 @@ func TestPostgresPreflightRestrictedRole(t *testing.T) {
 	}
 	exec("ALTER TABLE archived_events RENAME TO holgut_migration_events")
 	exec("GRANT SELECT, INSERT ON holgut_migration_events TO " + role)
+	exec("ALTER TABLE holgut_migration_events DROP COLUMN no_transaction")
 	if _, err := m.Preflight(ctx); err != nil {
 		t.Fatal(err)
+	}
+	idxDir := t.TempDir()
+	indexMigration(t, idxDir, "CREATE INDEX CONCURRENTLY ix_items ON items(id)", "DROP INDEX CONCURRENTLY ix_items")
+	idxMigrator := indexMigrator(t, db, idxDir)
+	requireWriteIssue(t, ctx, idxMigrator, "upgrade the A5")
+	if _, err := idxMigrator.Up(ctx); !errors.Is(err, holgut.ErrPreflight) {
+		t.Fatalf("NoTransaction without journal upgrade: %v", err)
 	}
 	exec("REVOKE UPDATE ON holgut_schema_migrations FROM " + role)
 	if _, err := m.Up(ctx); !errors.Is(err, holgut.ErrPreflight) {

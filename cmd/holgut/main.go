@@ -154,6 +154,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 
 	var dryRun, strict, verbose bool
 	var labels audit.Metadata
+	var resumeID string
+	var resumeSet bool
 	logFormat := "text"
 	format := "text"
 	cfg, rest, err := config.Load(config.LoadOptions{
@@ -161,6 +163,15 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		RequireDSN: true,
 		LookupEnv:  a.lookupEnv,
 		RegisterFlags: func(flags *flag.FlagSet) {
+			if command == "up" || command == "down" {
+				flags.Func("resume-run", "reconcile one interrupted NoTransaction step", func(id string) error {
+					if resumeSet || id == "" {
+						return errors.New("expected one non-empty run ID")
+					}
+					resumeID, resumeSet = id, true
+					return nil
+				})
+			}
 			if command == "up" || command == "down" || command == "redo" {
 				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
 				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
@@ -192,6 +203,17 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	preview := command == "plan" || command == "preflight" || dryRun
+	for _, arg := range args {
+		name, _, _ := strings.Cut(arg, "=")
+		if (name == "--resume-run" || name == "-resume-run") && !resumeSet {
+			writeln(a.stderr, "usage error: --resume-run must be a separate flag with a run ID")
+			return exitUsage
+		}
+	}
+	if resumeSet && preview {
+		writeln(a.stderr, "usage error: --resume-run cannot be combined with --dry-run")
+		return exitUsage
+	}
 	if logFormat != "text" && logFormat != "json" || format != "text" && format != "json" {
 		writeln(a.stderr, "usage error: expected format text or json")
 		return exitUsage
@@ -225,7 +247,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		a.logger = newAuditLogger(a.stderr, logFormat)
 	}
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
-		Actor: labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
+		ResumeRunID: resumeID,
+		Actor:       labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
 		Logger:              a.logger,
 		ExpectedDatabase:    cfg.ExpectedDatabase,
 		ExpectedSchema:      cfg.ExpectedSchema,
@@ -355,8 +378,8 @@ func (a app) printUsage() {
   holgut validate [flags] [--format text|json] [--strict]
   holgut plan [flags] [--format text|json] [--strict]
   holgut preflight [flags] [--format text|json] [--strict]
-  holgut up [flags] [--dry-run [--format text|json] [--strict]]
-  holgut down [flags]
+  holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
+  holgut down [flags] [--resume-run <id>]
   holgut redo [flags]
   holgut status [flags] [--verbose] [--format text|json]
   holgut dbversion [flags]
@@ -372,6 +395,7 @@ Flags:
   --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
 
 Migration audit (up, down, redo):
+  --resume-run <id>               reconcile one interrupted index step without DDL (up/down)
   --log-format <text|json>        structured logs on stderr, default text
   --actor <name>                  deployment identity, defaults to database role
   --environment <name>            public environment label

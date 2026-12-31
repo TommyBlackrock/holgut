@@ -21,6 +21,7 @@ Current scope:
 - Advisory lock protection for migration runs.
 - Migration checksums.
 - Append-only migration attempt events and structured text or JSON logs.
+- Opt-in concurrent B-tree index migrations with catalog checks and explicit recovery.
 - UTF-8 validation for SQL migration files, enabled by default.
 - UTC timestamps in public status output.
 
@@ -328,6 +329,7 @@ migrations/20260701153000_init_schema.sql:8:1: warn HG001_DROP_TABLE [down]: DRO
 | `HG008_NOT_NULL` | Adding a non-null column or setting `NOT NULL` |
 | `HG009_EXCLUSIVE_LOCK` | An explicit `LOCK` using the default or `ACCESS EXCLUSIVE` mode |
 | `HG010_TRANSACTION_CONTROL` | Taking over Holgut's transaction (error) |
+| `HG011_REQUIRES_NO_TRANSACTION` | Concurrent index DDL without the file directive (error) |
 
 **Warnings** are advisory. Use `validate --strict` in CI to fail on them.
 To acknowledge an intentional warning, specify the exact file name, direction,
@@ -353,8 +355,105 @@ matching `errors.Is(err, holgut.ErrTransactionControl)`.
 These are static checks, not a PostgreSQL syntax checker or a sandbox. They
 do not inspect dynamic SQL or quoted function bodies, determine whether a
 `WHERE` is selective, predict lock duration, or compare files with database
-history. Holgut never rewrites SQL. A concurrent index build still requires
-execution outside the migration transaction, which Holgut does not yet support.
+history. Holgut never rewrites SQL.
+
+## Concurrent Index Migrations
+
+Ordinary SQL files and Go callbacks remain transactional. For a concurrent
+index, put the following in its own versioned SQL file. Place the directive
+once, before `Up`. Each section must contain exactly one statement.
+
+```sql
+-- +holgut NoTransaction
+-- +holgut Up
+CREATE INDEX CONCURRENTLY users_email_idx ON users (email);
+
+-- +holgut Down
+DROP INDEX CONCURRENTLY users_email_idx;
+```
+
+The supported pair is a named `CREATE [UNIQUE] INDEX CONCURRENTLY` on one
+or more plain columns of a regular table, with optional `USING btree`, and
+a matching `DROP INDEX CONCURRENTLY`. Use the same schema qualification
+for the table and the drop target, or omit it on both. The schema must
+match the history schema. Use ASCII identifiers or double-quoted, single-line
+names up to 63 bytes. The index name in CREATE is not schema-qualified.
+Expressions, predicates, custom sort options, other access methods, arbitrary
+non-transactional SQL and Go callbacks are not supported in this mode.
+
+`validate` checks the pair offline. `plan`, `preflight` and `up --dry-run`
+mark these steps as `NoTransaction` (`no_transaction: true` in JSON).
+The Go API exposes `PlanStep.NoTransaction` and `MigrationSummary.NoTransaction`.
+Catalog checks run at execution time because a previous step can create
+the table. Use one session-level lock ID for all runners and coordinate
+external DDL separately: the advisory lock does not block unrelated clients.
+
+**Ownership matters.** With `IF NOT EXISTS`, an existing valid, matching
+index is accepted and a later Down can remove it. Without that clause,
+an existing index is rejected. A missing index before a normal Down is
+treated as drift even with `IF EXISTS`. An invalid, shadowed or mismatched
+index is never automatically dropped or rebuilt.
+
+### Recovering an interrupted attempt
+
+Holgut persists `started` before running DDL on the locked connection.
+It checks the catalog, executes the original SQL outside a transaction,
+then checks the result. Only the version change and `succeeded` event
+commit together. **DDL cannot roll back with the history write.** An
+interrupted operation may have changed the schema even if the reported
+version did not advance.
+
+1. Stop competing deployments. Run `holgut status --verbose --format=json`
+   against the intended target and inspect the last event, direction,
+   checksum and run ID. Check the actual index, for example:
+
+   ```sql
+   SELECT i.indisvalid, i.indisready, i.indislive,
+          pg_catalog.pg_get_indexdef(i.indexrelid)
+   FROM pg_catalog.pg_index i
+   WHERE i.indexrelid = pg_catalog.to_regclass('public.users_email_idx');
+   ```
+
+2. Compare schema, table, uniqueness and ordered columns with the original
+   file. For `INDEX_INVALID` or `INDEX_MISMATCH`, investigate the failure
+   and have the owner repair the object or restore the expected state.
+   Never assume a name match or successful `IF NOT EXISTS` proves validity.
+   See [PostgreSQL concurrent index builds](https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY).
+3. For a terminal `failed` event, review the cause and retry the intended
+   operation after repair. For an unmatched `started` event, first confirm
+   the original process is no longer running. Normal writes are blocked.
+   Use **only the interrupted direction**, including for a partial redo:
+
+   ```bash
+   holgut up --config holgut.yaml --resume-run "$RUN_ID"
+   # For an interrupted Down, use down instead of up.
+   ```
+
+4. Resume checks the run, direction, current version, original file and
+   database objects under the lock. It runs no migration SQL and does not
+   advance to a later step. A proven postcondition completes the original
+   attempt. A proven precondition closes it as failed (`NOT_APPLIED`, exit 1);
+   review before a fresh run. An unverifiable result remains open. Check
+   `status --verbose` again before continuing.
+
+In Go, use a dedicated migrator with `Options.ResumeRunID` and call
+`Up` or `Down`. Use `errors.Is` with `holgut.ErrOutcomeUnknown`,
+`ErrRecoveryRequired`, `ErrNotApplied`, `ErrIndexInvalid` and
+`ErrIndexMismatch`. `ErrRequiresNoTransaction` indicates a missing directive.
+
+**Upgrading from A5:** existing transactional migrations need no new
+privileges. The first concurrent index attempt upgrades the events table
+under the lock. For restricted roles, run the following once as the owner
+in the target schema before deploying. Keep all runners on the new version.
+
+```sql
+BEGIN;
+ALTER TABLE holgut_migration_events
+    ADD COLUMN no_transaction boolean NOT NULL DEFAULT false;
+CREATE INDEX holgut_events_non_tx ON holgut_migration_events (event_id DESC)
+    WHERE no_transaction;
+COMMIT;
+```
 
 ## Go Migrations
 
@@ -460,8 +559,8 @@ holgut create [flags] <name>
 holgut validate [flags] [--format text|json] [--strict]
 holgut plan [flags] [--format text|json] [--strict]
 holgut preflight [flags] [--format text|json] [--strict]
-holgut up [flags] [--dry-run [--format text|json] [--strict]]
-holgut down [flags]
+holgut up [flags] [--dry-run [--format text|json] [--strict] | --resume-run <id>]
+holgut down [flags] [--resume-run <id>]
 holgut redo [flags]
 holgut status [flags] [--verbose] [--format text|json]
 holgut dbversion [flags]
@@ -586,9 +685,9 @@ ORDER BY event_id;
 
 - `started` commits before the migration begins. If it cannot be written,
   Holgut does not execute the migration.
-- `succeeded` commits in the same transaction as the migration and state
-  change. Failure to append it rolls back those changes.
-- `failed` is recorded after rollback, independently of the current state.
+- `succeeded` commits with the state change and, for transactional
+  migrations, the migration itself. See the separate DDL guarantee above.
+- `failed` is recorded after rollback or a confirmed index failure.
   For example, a failed down can leave a version applied. If the failure
   event cannot be written, Holgut returns both errors to the caller.
 - A start without a terminal event can mean a running migration, an
@@ -670,7 +769,7 @@ test/integration            PostgreSQL integration tests
 Holgut keeps migration execution deliberately conservative:
 
 - one global advisory lock per migration run;
-- migration body and successful state write in the same transaction;
+- atomic migration and history writes by default; explicit reconciliation for concurrent indexes;
 - failed applications recorded without overwriting an applied version;
 - checksum comparison for applied migrations;
 - out-of-order and orphaned migration guards;

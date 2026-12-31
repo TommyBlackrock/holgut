@@ -69,15 +69,16 @@ func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
 		}
 		sum := sha256.Sum256(file.data)
 		migrations = append(migrations, domain.Migration{
-			Version:     file.version,
-			Name:        file.name,
-			Type:        domain.MigrationTypeSQL,
-			Checksum:    hex.EncodeToString(sum[:]),
-			UpSQL:       file.sections.Up,
-			DownSQL:     file.sections.Down,
-			UpBlocked:   upBlocked,
-			UpFindings:  findings,
-			DownBlocked: downBlocked,
+			Version:         file.version,
+			Name:            file.name,
+			Type:            domain.MigrationTypeSQL,
+			Checksum:        hex.EncodeToString(sum[:]),
+			UpSQL:           file.sections.Up,
+			DownSQL:         file.sections.Down,
+			ConcurrentIndex: file.index,
+			UpBlocked:       upBlocked,
+			UpFindings:      findings,
+			DownBlocked:     downBlocked,
 		})
 		return nil
 	})
@@ -91,6 +92,7 @@ type sqlFile struct {
 	path, version, name string
 	data                []byte
 	sections            sqlparser.Sections
+	index               *domain.Index
 	problems            []Finding
 }
 
@@ -173,7 +175,15 @@ func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
 			f.problem(line, column, "HG_UTF8", "invalid UTF-8 encoding", ErrInvalidMigrationFile)
 		}
 	}
+	var concurrent []Finding
 	sections, problems := sqlparser.InspectStatements(string(body), func(direction domain.Direction, tokens []sqlparser.Token) {
+		if sqlsafety.ConcurrentIndex(tokens) {
+			concurrent = append(concurrent, Finding{
+				Path: f.path, Line: tokens[0].Line, Column: tokens[0].Column, Direction: direction,
+				Code: "HG011_REQUIRES_NO_TRANSACTION", Severity: "error", cause: sqlsafety.ErrRequiresNoTransaction,
+				Message: "concurrent index operations require a separate -- +holgut NoTransaction file",
+			})
+		}
 		sqlsafety.Check(tokens, func(at sqlparser.Token, code, message string) {
 			finding := Finding{
 				Path: f.path, Line: at.Line, Column: at.Column, Direction: direction,
@@ -188,6 +198,19 @@ func (f *sqlFile) read(mode os.FileMode, allowNonUTF8 bool) {
 	})
 	for _, p := range problems {
 		f.problem(p.Line, p.Column, p.Code, p.Message, p)
+	}
+	if len(problems) == 0 {
+		if sections.NoTransaction {
+			var ok bool
+			f.index, ok = sections.ConcurrentIndex()
+			if !ok {
+				f.problem(1, 1, "HG_NO_TRANSACTION_INDEX",
+					"expected CREATE [UNIQUE] INDEX CONCURRENTLY on plain B-tree columns and matching DROP INDEX CONCURRENTLY",
+					sqlparser.ErrInvalidFormat)
+			}
+		} else {
+			f.problems = append(f.problems, concurrent...)
+		}
 	}
 	f.sections = sections
 }

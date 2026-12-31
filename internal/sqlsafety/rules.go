@@ -12,6 +12,15 @@ import (
 // managed by Holgut. Unlike warnings, it cannot be suppressed.
 var ErrTransactionControl = errors.New("migration controls its own transaction")
 
+var ErrRequiresNoTransaction = errors.New("concurrent index operation requires NoTransaction")
+
+func ConcurrentIndex(tokens []sqlparser.Token) bool {
+	s := statement(tokens)
+	return s.starts("CREATE", "INDEX", "CONCURRENTLY") ||
+		s.starts("CREATE", "UNIQUE", "INDEX", "CONCURRENTLY") ||
+		s.starts("DROP", "INDEX", "CONCURRENTLY")
+}
+
 const (
 	TransactionControl = "HG010_TRANSACTION_CONTROL"
 	dropTable          = "HG001_DROP_TABLE"
@@ -32,7 +41,7 @@ var warnings = map[string]string{
 	truncate:      "TRUNCATE removes all rows and takes an exclusive lock",
 	updateAll:     "UPDATE has no outer WHERE clause; check the target rows",
 	deleteAll:     "DELETE has no outer WHERE clause; check the target rows",
-	createIndex:   "CREATE INDEX can block writes; consider a separate concurrent build outside this transaction",
+	createIndex:   "CREATE INDEX can block writes; consider CREATE INDEX CONCURRENTLY in a separate -- +holgut NoTransaction migration",
 	notNull:       "adding NOT NULL may require a table scan; backfill and validate existing rows first",
 	exclusiveLock: "ACCESS EXCLUSIVE blocks reads and writes; limit lock duration",
 }

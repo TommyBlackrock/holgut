@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/engine"
 	"github.com/jackc/pgx/v5"
 )
@@ -24,6 +25,13 @@ func (s *Store) ReadHistory(ctx context.Context) (engine.History, error) {
 	return s.readSnapshot(ctx, func(tx *sql.Tx, h *engine.History) error {
 		var err error
 		h.Applied, err = queryVersionRecords(ctx, tx, fmt.Sprintf(appliedVersionsSQL, historyTable(h.Schema)))
+		if err == nil && h.HasEventMode && h.ValidEvents && h.CanReadEvents {
+			var unfinished *audit.Event
+			unfinished, err = unfinishedIndex(ctx, tx, eventsTable(h.Schema))
+			if unfinished != nil {
+				return audit.ErrRecoveryRequired
+			}
+		}
 		return err
 	})
 }
@@ -63,6 +71,9 @@ SELECT pg_catalog.current_database(), COALESCE(pg_catalog.current_schema(), ''),
        COALESCE(pg_catalog.has_schema_privilege(n.oid, 'CREATE'), false),
        COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()), 'local'),
        events.oid IS NOT NULL,
+       EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = events.oid
+               AND attname = 'no_transaction' AND NOT attisdropped),
+       COALESCE(pg_catalog.pg_has_role(events.relowner, 'USAGE'),false),
        COALESCE(events.relkind = 'r' AND events.relpersistence = 'p'
                 AND NOT pg_catalog.row_security_active(events.oid), false),
        COALESCE(pg_catalog.has_table_privilege(events.oid, 'SELECT'), false),
@@ -119,10 +130,11 @@ type Target struct {
 func (expected Target) inspect(ctx context.Context, db targetReader) (history engine.History, err error) {
 	var path, kind, invalidColumn string
 	var filtered, readOnly, canCreate, permanent, canInsert, canUpdate, versionKey bool
-	var readEvents, insertEvents bool
+	var insertEvents bool
 	err = db.QueryRowContext(ctx, targetSQL).Scan(
 		&history.Database, &history.Schema, &path, &history.Role, &readOnly, &canCreate,
-		&history.Host, &history.HasEvents, &history.ValidEvents, &readEvents, &insertEvents,
+		&history.Host, &history.HasEvents, &history.HasEventMode, &history.CanUpgradeEvents,
+		&history.ValidEvents, &history.CanReadEvents, &insertEvents,
 		&kind, &filtered, &permanent, &canInsert, &canUpdate, &invalidColumn, &versionKey, &history.UntrackedSchema,
 	)
 	if err != nil {
@@ -151,7 +163,7 @@ func (expected Target) inspect(ctx context.Context, db targetReader) (history en
 		history.WriteIssues = append(history.WriteIssues, "missing CREATE on schema for migration events")
 	case history.HasEvents && !history.ValidEvents:
 		history.WriteIssues = append(history.WriteIssues, "migration events require a permanent table without active row-level security")
-	case history.HasEvents && (!readEvents || !insertEvents):
+	case history.HasEvents && (!history.CanReadEvents || !insertEvents):
 		history.WriteIssues = append(history.WriteIssues, "migration events require SELECT and INSERT")
 	}
 	if kind == "" {

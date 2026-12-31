@@ -34,7 +34,9 @@ func (a app) databaseError(operation string, err error) {
 	code := audit.ErrorCode(err)
 	message := operation
 	for _, known := range []error{
-		holgut.ErrOutcomeUnknown, holgut.ErrAdvisoryLockTimeout, holgut.ErrPreflight,
+		holgut.ErrIndexInvalid, holgut.ErrIndexMismatch, holgut.ErrRecoveryRequired,
+		holgut.ErrOutcomeUnknown, holgut.ErrNotApplied, holgut.ErrRequiresNoTransaction,
+		holgut.ErrAdvisoryLockTimeout, holgut.ErrPreflight,
 		holgut.ErrChangedMigration, holgut.ErrOrphanedMigration, holgut.ErrOutOfOrderMigration,
 		holgut.ErrTransactionControl, holgut.ErrNoAppliedMigrations,
 	} {
@@ -45,6 +47,9 @@ func (a app) databaseError(operation string, err error) {
 			}
 			break
 		}
+	}
+	if errors.Is(err, holgut.ErrOutcomeUnknown) {
+		message = operation + ": migration outcome unknown; inspect status --verbose before retrying"
 	}
 	var mismatch *engine.TargetError
 	var finding source.Finding
@@ -121,7 +126,7 @@ func writeStatusJSON(w io.Writer, rows []holgut.StatusRow) error {
 
 func writeVerboseStatus(w io.Writer, rows []holgut.StatusRow) error {
 	out := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(out, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tCHECKSUM\tLAST_EVENT_AT\tCOMMAND\tDIRECTION\tATTEMPT\tRESULT\tACTOR\tRUN_ID\tDURATION_MS\tERROR"); err != nil {
+	if _, err := fmt.Fprintln(out, "VERSION\tNAME\tSTATUS\tUPDATED_AT\tCHECKSUM\tLAST_EVENT_AT\tCOMMAND\tDIRECTION\tATTEMPT\tRESULT\tACTOR\tRUN_ID\tDURATION_MS\tERROR\tNO_TRANSACTION"); err != nil {
 		return err
 	}
 	for _, r := range rows {
@@ -129,9 +134,9 @@ func writeVerboseStatus(w io.Writer, rows []holgut.StatusRow) error {
 		if e == nil {
 			e = &holgut.AuditEvent{DurationMS: r.DurationMS, ErrorCode: r.ErrorMessage}
 		}
-		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%s\n",
+		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%s\t%t\n",
 			r.Version, r.Name, r.Status, formatUTC(r.UpdatedAt), r.Checksum, formatUTC(e.Time),
-			e.Command, e.Direction, e.Attempt, e.Result, e.Actor, e.RunID, e.DurationMS, e.ErrorCode); err != nil {
+			e.Command, e.Direction, e.Attempt, e.Result, e.Actor, e.RunID, e.DurationMS, e.ErrorCode, e.NoTransaction); err != nil {
 			return err
 		}
 	}

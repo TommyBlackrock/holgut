@@ -13,13 +13,15 @@ import (
 const (
 	upDirective   = "-- +holgut Up"
 	downDirective = "-- +holgut Down"
+	noTxDirective = "-- +holgut NoTransaction"
 )
 
 var ErrInvalidFormat = errors.New("invalid SQL migration format")
 
 type Sections struct {
-	Up   string
-	Down string
+	Up            string
+	Down          string
+	NoTransaction bool
 }
 
 // Problem locates a structural error in the original file, using one-based coordinates.
@@ -69,7 +71,17 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 	var state lexicalState
 	var direction domain.Direction
 	var statement statementTokens
+	var noTx bool
+	var count int
 	flush := func() {
+		if noTx && len(statement.tokens) != 0 {
+			count++
+			if count == 2 {
+				at := statement.tokens[0]
+				problems = append(problems, Problem{at.Line, at.Column, "HG_MULTIPLE_STATEMENTS",
+					"NoTransaction requires exactly one statement per section"})
+			}
+		}
 		if visit != nil && len(statement.tokens) != 0 {
 			visit(direction, statement.tokens)
 		}
@@ -82,6 +94,16 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 		if state.outside() && statement.atomicDepth == 0 {
 			switch strings.TrimSpace(line) {
 			case "":
+				continue
+			case noTxDirective:
+				switch {
+				case up != 0:
+					add(n, "HG_DIRECTIVE_ORDER", noTxDirective+" must precede "+upDirective)
+				case noTx:
+					add(n, "HG_DUPLICATE_NO_TRANSACTION", "duplicate "+noTxDirective+" directive")
+				default:
+					noTx = true
+				}
 				continue
 			case upDirective:
 				if up != 0 {
@@ -99,10 +121,16 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 					add(n, "HG_DUPLICATE_DOWN", "duplicate "+downDirective+" directive")
 				default:
 					flush()
+					count = 0
 					down = n
 					direction = domain.DirectionDown
 				}
 				continue
+			default:
+				if strings.HasPrefix(strings.TrimSpace(line), noTxDirective) {
+					add(n, "HG_NO_TRANSACTION_DIRECTIVE", noTxDirective+" takes no arguments")
+					continue
+				}
 			}
 		}
 
@@ -152,7 +180,8 @@ func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sec
 	}
 
 	return Sections{
-		Up:   strings.TrimSpace(strings.Join(lines[up:down-1], "\n")),
-		Down: strings.TrimSpace(strings.Join(lines[down:], "\n")),
+		NoTransaction: noTx,
+		Up:            strings.TrimSpace(strings.Join(lines[up:down-1], "\n")),
+		Down:          strings.TrimSpace(strings.Join(lines[down:], "\n")),
 	}, nil
 }

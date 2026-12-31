@@ -36,9 +36,20 @@ type writer struct {
 
 // Prepare runs on the advisory lock owner. Never cache the resolved table on the pool.
 func (s *Store) Prepare(ctx context.Context) (engine.Writer, error) {
+	return s.prepare(ctx, false)
+}
+
+func (s *Store) PrepareResume(ctx context.Context) (engine.Writer, error) {
+	return s.prepare(ctx, true)
+}
+
+func (s *Store) prepare(ctx context.Context, resume bool) (engine.Writer, error) {
 	target, err := s.expected.inspect(ctx, s.db)
 	if err != nil {
 		return nil, err
+	}
+	if resume && (!target.HasHistory || !target.HasEventMode) {
+		return nil, audit.ErrRecoveryRequired
 	}
 	if err := target.CheckWrite(); err != nil {
 		return nil, err
@@ -50,6 +61,7 @@ func (s *Store) Prepare(ctx context.Context) (engine.Writer, error) {
 	}
 	if !target.HasEvents {
 		ddl += fmt.Sprintf(createEventsSQL, w.events)
+		w.target.HasEventMode = true
 	}
 	if ddl != "" {
 		if _, err := s.db.ExecContext(ctx, ddl); err != nil {

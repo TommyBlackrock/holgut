@@ -24,17 +24,20 @@ func (*TargetError) Unwrap() error { return ErrPreflight }
 
 // History describes one consistent read of the target and its applied versions.
 type History struct {
-	Database        string
-	Schema          string
-	Role            string
-	Host            string
-	HasEvents       bool
-	ValidEvents     bool
-	SearchPath      []string
-	HasHistory      bool
-	UntrackedSchema bool
-	WriteIssues     []string
-	Applied         []domain.VersionRecord
+	Database         string
+	Schema           string
+	Role             string
+	Host             string
+	HasEvents        bool
+	HasEventMode     bool
+	CanReadEvents    bool
+	CanUpgradeEvents bool
+	ValidEvents      bool
+	SearchPath       []string
+	HasHistory       bool
+	UntrackedSchema  bool
+	WriteIssues      []string
+	Applied          []domain.VersionRecord
 }
 
 // CheckWrite is deliberately separate: read-only clients may still preview Up.
@@ -68,6 +71,14 @@ func (e *Engine) Plan(ctx context.Context) (Plan, error) {
 	}
 
 	plan := Plan{History: history, Pending: pending}
+	if history.HasEvents && !history.HasEventMode && !history.CanUpgradeEvents {
+		for _, m := range pending {
+			if m.ConcurrentIndex != nil {
+				plan.History.WriteIssues = append(plan.History.WriteIssues, "upgrade the A5 migration events table as owner before NoTransaction")
+				break
+			}
+		}
+	}
 	for _, record := range history.Applied {
 		plan.CurrentVersion = max(plan.CurrentVersion, record.Version)
 	}

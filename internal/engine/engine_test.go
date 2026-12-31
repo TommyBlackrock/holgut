@@ -634,14 +634,16 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
-	events    []audit.Event
-	eventErr  map[string]error
-	history   History
-	recorder  *callRecorder
-	applied   []domain.VersionRecord
-	all       []domain.VersionRecord
-	txStore   TxStore
-	dbVersion string
+	unfinished         *audit.Event
+	indexErr, checkErr error
+	events             []audit.Event
+	eventErr           map[string]error
+	history            History
+	recorder           *callRecorder
+	applied            []domain.VersionRecord
+	all                []domain.VersionRecord
+	txStore            TxStore
+	dbVersion          string
 
 	dbVersionErr    error
 	prepareErr      error
@@ -651,6 +653,20 @@ type fakeStore struct {
 	commitErr       error
 	markFailedErr   error
 	markFailedCalls int
+}
+
+func (s *fakeStore) UnfinishedIndex(context.Context) (*audit.Event, error) {
+	return s.unfinished, nil
+}
+
+func (s *fakeStore) ExecIndex(_ context.Context, m domain.Migration, d domain.Direction) error {
+	s.recorder.add("index.exec:" + m.Version + ":" + string(d))
+	return s.indexErr
+}
+
+func (s *fakeStore) CheckIndex(_ context.Context, m domain.Migration, d domain.Direction) error {
+	s.recorder.add("index.check:" + m.Version + ":" + string(d))
+	return s.checkErr
 }
 
 type statusSummary struct {
@@ -681,6 +697,10 @@ func (s *fakeStore) ReadHistory(context.Context) (History, error) {
 func (s *fakeStore) Prepare(context.Context) (Writer, error) {
 	s.recorder.add("store.prepare")
 	return s, s.prepareErr
+}
+
+func (s *fakeStore) PrepareResume(ctx context.Context) (Writer, error) {
+	return s.Prepare(ctx)
 }
 
 func (s *fakeStore) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {

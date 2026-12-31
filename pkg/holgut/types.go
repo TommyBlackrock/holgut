@@ -38,10 +38,11 @@ const (
 )
 
 type MigrationSummary struct {
-	Version  string
-	Name     string
-	Type     MigrationType
-	Checksum string
+	NoTransaction bool
+	Version       string
+	Name          string
+	Type          MigrationType
+	Checksum      string
 }
 
 type Report struct {

@@ -26,10 +26,11 @@ func publicMigrationSummaries(migrations []domain.Migration) []MigrationSummary 
 
 func publicMigrationSummary(migration domain.Migration) MigrationSummary {
 	return MigrationSummary{
-		Version:  migration.Version,
-		Name:     migration.Name,
-		Type:     MigrationType(migration.Type),
-		Checksum: migration.Checksum,
+		NoTransaction: migration.ConcurrentIndex != nil,
+		Version:       migration.Version,
+		Name:          migration.Name,
+		Type:          MigrationType(migration.Type),
+		Checksum:      migration.Checksum,
 	}
 }
 

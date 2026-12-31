@@ -19,6 +19,13 @@ const (
 // ErrOutcomeUnknown means the transport did not confirm commit or rollback.
 var ErrOutcomeUnknown = errors.New("migration outcome unknown; check history before retrying")
 
+var (
+	ErrIndexInvalid     = errors.New("index is invalid or not ready; inspect pg_index before manual repair")
+	ErrIndexMismatch    = errors.New("unexpected index definition or target; inspect pg_get_indexdef and search_path")
+	ErrRecoveryRequired = errors.New("check status --verbose and the index; resume the interrupted direction only with --resume-run and its run ID")
+	ErrNotApplied       = errors.New("index operation did not take effect; attempt closed, review before a new run")
+)
+
 type Metadata struct {
 	Actor         string `json:"actor"`
 	Environment   string `json:"environment"`
@@ -29,24 +36,25 @@ type Metadata struct {
 
 type Event struct {
 	Metadata
-	EventID    int64     `json:"event_id"`
-	RunID      string    `json:"run_id"`
-	Time       time.Time `json:"occurred_at"`
-	Command    string    `json:"command"`
-	Version    string    `json:"migration_version"`
-	Name       string    `json:"migration_name"`
-	Checksum   string    `json:"checksum"`
-	Direction  string    `json:"direction"`
-	Attempt    int64     `json:"attempt"`
-	Before     string    `json:"version_before"`
-	After      string    `json:"version_after"`
-	Host       string    `json:"db_host"`
-	Database   string    `json:"db_name"`
-	Schema     string    `json:"db_schema"`
-	Role       string    `json:"db_role"`
-	Result     string    `json:"result"`
-	DurationMS int64     `json:"duration_ms"`
-	ErrorCode  string    `json:"error_code"`
+	NoTransaction bool      `json:"no_transaction,omitempty"`
+	EventID       int64     `json:"event_id"`
+	RunID         string    `json:"run_id"`
+	Time          time.Time `json:"occurred_at"`
+	Command       string    `json:"command"`
+	Version       string    `json:"migration_version"`
+	Name          string    `json:"migration_name"`
+	Checksum      string    `json:"checksum"`
+	Direction     string    `json:"direction"`
+	Attempt       int64     `json:"attempt"`
+	Before        string    `json:"version_before"`
+	After         string    `json:"version_after"`
+	Host          string    `json:"db_host"`
+	Database      string    `json:"db_name"`
+	Schema        string    `json:"db_schema"`
+	Role          string    `json:"db_role"`
+	Result        string    `json:"result"`
+	DurationMS    int64     `json:"duration_ms"`
+	ErrorCode     string    `json:"error_code"`
 }
 
 var (
@@ -101,6 +109,14 @@ func ErrorCode(err error) string {
 		return ""
 	case errors.Is(err, ErrOutcomeUnknown):
 		return "OUTCOME_UNKNOWN"
+	case errors.Is(err, ErrIndexInvalid):
+		return "INDEX_INVALID"
+	case errors.Is(err, ErrIndexMismatch):
+		return "INDEX_MISMATCH"
+	case errors.Is(err, ErrRecoveryRequired):
+		return "RECOVERY_REQUIRED"
+	case errors.Is(err, ErrNotApplied):
+		return "NOT_APPLIED"
 	case errors.Is(err, context.Canceled):
 		return "CANCELED"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -115,7 +131,8 @@ func ErrorCode(err error) string {
 
 func SafeStoredCode(value string) string {
 	switch value {
-	case "", "CANCELED", "DEADLINE_EXCEEDED", "OUTCOME_UNKNOWN", "MIGRATION_ERROR":
+	case "", "CANCELED", "DEADLINE_EXCEEDED", "OUTCOME_UNKNOWN", "MIGRATION_ERROR",
+		"INDEX_INVALID", "INDEX_MISMATCH", "RECOVERY_REQUIRED", "NOT_APPLIED":
 		return value
 	}
 	if state.MatchString(value) {
@@ -133,6 +150,7 @@ func (e Event) Log(ctx context.Context, logger *slog.Logger) {
 		level = slog.LevelError
 	}
 	logger.Log(ctx, level, "migration attempt",
+		"no_transaction", e.NoTransaction,
 		"event_id", e.EventID, "run_id", e.RunID, "command", e.Command,
 		"migration_version", e.Version, "migration_name", e.Name, "direction", e.Direction,
 		"checksum", e.Checksum, "attempt", e.Attempt, "duration_ms", e.DurationMS,

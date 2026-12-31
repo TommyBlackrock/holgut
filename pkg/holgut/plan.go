@@ -28,11 +28,12 @@ type PreflightReport struct {
 
 // PlanStep describes a pending migration without the SQL body or Go callback.
 type PlanStep struct {
-	Version  string        `json:"version"`
-	Name     string        `json:"name"`
-	Type     MigrationType `json:"type"`
-	Checksum string        `json:"checksum"`
-	Findings []PlanFinding `json:"findings"`
+	NoTransaction bool          `json:"no_transaction,omitempty"`
+	Version       string        `json:"version"`
+	Name          string        `json:"name"`
+	Type          MigrationType `json:"type"`
+	Checksum      string        `json:"checksum"`
+	Findings      []PlanFinding `json:"findings"`
 }
 
 // PlanFinding describes a safety check in a pending Up section.
@@ -89,7 +90,8 @@ func publicPlan(p engine.Plan) Plan {
 	}
 	for _, m := range p.Pending {
 		step := PlanStep{
-			Version: m.Version, Name: m.Name, Type: MigrationType(m.Type), Checksum: m.Checksum,
+			NoTransaction: m.ConcurrentIndex != nil,
+			Version:       m.Version, Name: m.Name, Type: MigrationType(m.Type), Checksum: m.Checksum,
 			Findings: make([]PlanFinding, 0, len(m.UpFindings)),
 		}
 		for _, f := range m.UpFindings {

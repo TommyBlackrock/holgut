@@ -21,7 +21,8 @@ func (a app) runPlan(ctx context.Context, m migrator, command, format string, st
 		label = command
 	}
 	plan, err := preview(ctx)
-	if err != nil && !errors.Is(err, holgut.ErrTransactionControl) && plan.Preflight == nil {
+	if err != nil && !errors.Is(err, holgut.ErrTransactionControl) &&
+		!errors.Is(err, holgut.ErrRequiresNoTransaction) && plan.Preflight == nil {
 		a.databaseError(label+" failed", err)
 		return exitError
 	}
@@ -73,6 +74,9 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 		versionLabel(plan.CurrentVersion), versionLabel(plan.TargetVersion), len(plan.Pending))
 	for _, step := range plan.Pending {
 		writef(out, "up %s %s (%s) %s\n", step.Version, step.Name, step.Type, step.Checksum)
+		if step.NoTransaction {
+			writeln(out, "  NoTransaction: concurrent index DDL commits separately from history")
+		}
 		for _, f := range step.Findings {
 			writef(out, "  %s:%d:%d: %s %s [%s]: %s\n",
 				f.Path, f.Line, f.Column, f.Severity, f.Code, f.Direction, f.Message)

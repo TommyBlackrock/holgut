@@ -32,7 +32,12 @@ var (
 	// ErrPreflight identifies a target unsuitable for Holgut's migration history.
 	ErrPreflight = engine.ErrPreflight
 	// ErrOutcomeUnknown requires checking history before retrying a lost commit.
-	ErrOutcomeUnknown = audit.ErrOutcomeUnknown
+	ErrOutcomeUnknown        = audit.ErrOutcomeUnknown
+	ErrRequiresNoTransaction = sqlsafety.ErrRequiresNoTransaction
+	ErrIndexInvalid          = audit.ErrIndexInvalid
+	ErrIndexMismatch         = audit.ErrIndexMismatch
+	ErrRecoveryRequired      = audit.ErrRecoveryRequired
+	ErrNotApplied            = audit.ErrNotApplied
 	// Plan and Up apply the same migration history checks.
 	ErrChangedMigration    = engine.ErrChangedMigration
 	ErrOrphanedMigration   = engine.ErrOrphanedMigration
@@ -41,6 +46,9 @@ var (
 )
 
 type Options struct {
+	// ResumeRunID restricts Up or Down to reconciling one interrupted index step.
+	// No migration SQL is executed in this mode.
+	ResumeRunID string
 	// Optional public labels for audit events. Logger receives structured events.
 	Actor, Environment, GitSHA, TraceID string
 	Logger                              *slog.Logger
@@ -134,7 +142,7 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 	locker := postgres.NewLocker(db, opts.AdvisoryLockID, opts.AdvisoryLockTimeout, expected)
 
 	return &Migrator{
-		engine: engine.New(migrationSource, store, locker).WithAudit(metadata, opts.Logger),
+		engine: engine.New(migrationSource, store, locker).WithAudit(metadata, opts.Logger).WithResumeRun(opts.ResumeRunID),
 	}, nil
 }
 
