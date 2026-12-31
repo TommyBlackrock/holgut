@@ -108,6 +108,8 @@ func (a app) run(ctx context.Context, args []string) int {
 func (a app) runCreate(args []string) int {
 	if hasHelp(args) {
 		a.printUsage()
+		writeln(a.stderr, "\ncreate writes a draft. Add SQL to both Up and Down, then run holgut validate.")
+		writeln(a.stderr, "Only one migration per UTC second is allowed in a directory. On conflict, retry in the next second.")
 
 		return exitSuccess
 	}

@@ -89,6 +89,16 @@ This creates a timestamped file such as:
 migrations/20260701153000_init_schema.sql
 ```
 
+Versions use UTC with one-second precision. In a shared directory, two
+`holgut create` commands for the same second compete for one version, even
+with different names. The losing command exits with code 1. Retry in the
+next second. Holgut never overwrites a file or silently increments a version.
+
+During creation, Holgut reserves the version with an empty directory named
+`.holgut-<version>.lock`. An abrupt exit can leave this directory behind.
+It is ignored by migration discovery and does not block later timestamps.
+Separate checkouts do not share reservations; run `holgut validate` after merging.
+
 Edit the migration:
 
 ```sql

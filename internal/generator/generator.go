@@ -20,7 +20,7 @@ const sqlTemplate = `-- +holgut Up
 var (
 	// ErrInvalidMigrationName means a user supplied migration name cannot be safely used.
 	ErrInvalidMigrationName = errors.New("invalid migration name")
-	// ErrMigrationVersionExists means a migration with the same timestamp already exists.
+	// ErrMigrationVersionExists means a timestamp is already reserved or in use.
 	ErrMigrationVersionExists = errors.New("migration version already exists")
 )
 
@@ -71,7 +71,7 @@ func New(dir string, clock Clock) *Generator {
 }
 
 // CreateSQL creates a new SQL migration file from the default Holgut template.
-func (g *Generator) CreateSQL(name string) (MigrationFile, error) {
+func (g *Generator) CreateSQL(name string) (created MigrationFile, err error) {
 	normalizedName, err := NormalizeMigrationName(name)
 	if err != nil {
 		return MigrationFile{}, err
@@ -82,6 +82,27 @@ func (g *Generator) CreateSQL(name string) (MigrationFile, error) {
 	}
 
 	version := g.clock.Now().UTC().Format(timestampLayout)
+	// O_EXCL on the final path alone cannot serialize different names. Reserve
+	// the version across processes before scanning for an existing migration.
+	reservation := filepath.Join(g.dir, ".holgut-"+version+".lock")
+	if err := os.Mkdir(reservation, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return MigrationFile{}, versionCollision(version)
+		}
+		return MigrationFile{}, fmt.Errorf("reserve migration version %s: %w", version, err)
+	}
+	defer func() {
+		releaseErr := os.Remove(reservation)
+		if releaseErr == nil {
+			return
+		}
+		if err == nil {
+			err = fmt.Errorf("created %s but could not release version reservation: %w", created.Path, releaseErr)
+			return
+		}
+		err = errors.Join(err, fmt.Errorf("release version reservation: %w", releaseErr))
+	}()
+
 	if err := ensureVersionDoesNotExist(g.dir, version); err != nil {
 		return MigrationFile{}, err
 	}
@@ -92,11 +113,7 @@ func (g *Generator) CreateSQL(name string) (MigrationFile, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return MigrationFile{}, fmt.Errorf(
-				"%w: migration file for version %s already exists, retry in a second",
-				ErrMigrationVersionExists,
-				version,
-			)
+			return MigrationFile{}, versionCollision(version)
 		}
 
 		return MigrationFile{}, fmt.Errorf("create migration file: %w", err)
@@ -165,6 +182,10 @@ func NormalizeMigrationName(name string) (string, error) {
 	return normalized, nil
 }
 
+func versionCollision(version string) error {
+	return fmt.Errorf("%w: %s is reserved or in use, retry in a second", ErrMigrationVersionExists, version)
+}
+
 func ensureVersionDoesNotExist(dir string, version string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -174,11 +195,7 @@ func ensureVersionDoesNotExist(dir string, version string) error {
 	prefix := version + "_"
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), prefix) {
-			return fmt.Errorf(
-				"%w: migration file for version %s already exists, retry in a second",
-				ErrMigrationVersionExists,
-				version,
-			)
+			return versionCollision(version)
 		}
 	}
 
@@ -187,12 +204,14 @@ func ensureVersionDoesNotExist(dir string, version string) error {
 
 func writeAndClose(file *os.File, path string) (err error) {
 	defer func() {
-		if closeErr := file.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("close migration file: %w", closeErr)
+		if closeErr := file.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close migration file: %w", closeErr))
 		}
 
 		if err != nil {
-			_ = os.Remove(path)
+			if removeErr := os.Remove(path); removeErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove incomplete migration file: %w", removeErr))
+			}
 		}
 	}()
 
