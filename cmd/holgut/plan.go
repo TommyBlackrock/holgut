@@ -84,8 +84,21 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 			if r.Table != "" {
 				writef(out, " table=%q", r.Table)
 			}
+			if r.IndexName != "" {
+				writef(out, " index=%q", r.IndexName)
+			}
+			if r.Guard != "" {
+				writef(out, " guard=%q", r.Guard)
+			}
 			writef(out, " lock=%s rewrite=%s statistics=%s estimated_bytes=%s estimated_rows=%s\n",
 				r.Lock, r.Rewrite, r.Statistics, estimateLabel(r.EstimatedBytes), estimateLabel(r.EstimatedRows))
+			if c := r.ObjectCheck; c != nil {
+				source := ""
+				if c.Planned {
+					source = " (planned)"
+				}
+				writef(out, "    object: %s%s: %s\n", c.Status, source, c.Message)
+			}
 			writeDependencies(out, r)
 			writef(out, "    %s\n", r.Recommendation)
 		}

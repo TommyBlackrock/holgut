@@ -54,6 +54,36 @@ func TestAssessDirectTargets(t *testing.T) {
 	}
 }
 
+func TestAssessObjectGuards(t *testing.T) {
+	const sql = `-- +holgut Up
+CREATE TABLE IF NOT EXISTS app.t(id int);
+ALTER TABLE t DROP COLUMN IF EXISTS id;
+ALTER TABLE IF EXISTS t ADD COLUMN id int;
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "T""ix" ON app.t(id);
+CREATE INDEX ON app.t(id);
+DROP TABLE IF EXISTS app.t, other;
+-- +holgut Down
+SELECT 1;`
+	var got []domain.OperationRisk
+	_, problems := sqlparser.InspectStatements(sql, func(dir domain.Direction, tokens []sqlparser.Token) {
+		if dir == domain.DirectionUp {
+			got = append(got, Assess(tokens, nil)...)
+		}
+	})
+	want := []struct{ guard, index string }{
+		{"IF NOT EXISTS", ""}, {"", ""}, {"IF EXISTS", ""},
+		{"IF NOT EXISTS", `T"ix`}, {"", ""}, {"IF EXISTS", ""}, {"IF EXISTS", ""},
+	}
+	if len(problems) != 0 || len(got) != len(want) {
+		t.Fatalf("risks: %+v, problems: %+v", got, problems)
+	}
+	for i, w := range want {
+		if got[i].Guard != w.guard || got[i].IndexName != w.index {
+			t.Errorf("risk %d: %+v, want %+v", i, got[i], w)
+		}
+	}
+}
+
 func TestAssessDoesNotTreatLiteralAsTable(t *testing.T) {
 	_, _ = sqlparser.InspectStatements("-- +holgut Up\nDROP TABLE 'private'; ALTER TABLE; CREATE INDEX;\n-- +holgut Down\nSELECT 1;", func(_ domain.Direction, tokens []sqlparser.Token) {
 		for _, r := range Assess(tokens, nil) {

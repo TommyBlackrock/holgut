@@ -93,6 +93,30 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 	}
 }
 
+func TestObjectChecksAreAdvisory(t *testing.T) {
+	plan := samplePlan()
+	plan.Pending[0].Findings = nil
+	r := holgut.OperationRisk{
+		Operation: "CREATE INDEX", IndexName: "idx\nitems", Guard: "IF NOT EXISTS",
+		ObjectCheck: &holgut.ObjectCheck{Status: "missing", Message: "Target not found.", Planned: true},
+	}
+	r.Table = "items"
+	plan.Pending[0].Risks = []holgut.OperationRisk{r}
+	for _, args := range [][]string{{"plan", "--strict"}, {"up", "--dry-run", "--strict"}, {"preflight", "--strict"}} {
+		code, out, diag := runPreview(t, &fakeMigrator{plan: plan}, args...)
+		if code != exitSuccess || diag != "" || !strings.Contains(out, `index="idx\nitems" guard="IF NOT EXISTS"`) ||
+			!strings.Contains(out, "object: missing (planned): Target not found.") {
+			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+		code, out, diag = runPreview(t, &fakeMigrator{plan: plan}, append(args, "--format=json")...)
+		if code != exitSuccess || diag != "" || !json.Valid([]byte(out)) ||
+			!strings.Contains(out, `"object_check":{"status":"missing"`) || !strings.Contains(out, `"planned":true`) ||
+			!strings.Contains(out, `"index_name":"idx\nitems"`) || !strings.Contains(out, `"guard":"IF NOT EXISTS"`) {
+			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+	}
+}
+
 func TestDependencyCoverageInPlan(t *testing.T) {
 	for _, tc := range []struct {
 		deps       []holgut.Dependency

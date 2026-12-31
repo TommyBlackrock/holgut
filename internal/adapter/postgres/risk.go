@@ -10,18 +10,24 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
-// Use planner estimates only. Size functions opening the target relation
-// can wait behind DDL, and a partition parent's own pages exclude its leaves.
+// Preserve missing names and schemas without exposing relations behind a
+// missing USAGE grant. Planner estimates don't open or scan the target tables.
 const tableStatsSQL = `
 WITH targets AS (
-    SELECT requested."schema", requested."table", n.nspname, c.oid,
-           c.relkind, c.relhassubclass, c.reltuples, c.relpages
+    SELECT requested."schema", requested."table", c.oid,
+           c.relkind, c.relhassubclass, c.reltuples, c.relpages,
+           n.oid IS NULL AS missing_schema,
+           NOT pg_catalog.has_schema_privilege(n.oid,'USAGE') AS no_usage,
+           NOT pg_catalog.has_schema_privilege(n.oid,'CREATE') AS no_create,
+           pg_catalog.pg_has_role(n.nspowner,'USAGE') AS owns_schema,
+           NOT pg_catalog.pg_has_role(c.relowner,'USAGE') AS not_owner,
+           owner_table.relname AS index_table
     FROM pg_catalog.jsonb_to_recordset($1::jsonb) AS requested("schema" text, "table" text)
-    JOIN pg_catalog.pg_class c ON c.relname=requested."table"::name
-    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-    WHERE (requested."schema"='' AND pg_catalog.pg_table_is_visible(c.oid)
-           OR requested."schema"<>'' AND n.nspname=requested."schema"::name)
-      AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+    LEFT JOIN pg_catalog.pg_namespace n ON n.nspname=requested."schema"::name
+    LEFT JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=requested."table"::name
+        AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+    LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid=c.oid
+    LEFT JOIN pg_catalog.pg_class owner_table ON owner_table.oid=ix.indrelid
 ), tables AS (
     SELECT DISTINCT oid FROM targets WHERE relkind IN ('r', 'p')
 ), edges AS (
@@ -59,8 +65,15 @@ WITH targets AS (
                FILTER (WHERE visible) AS items
     FROM objects GROUP BY target
 )
-SELECT c."schema", c."table", c.nspname,
-       CASE WHEN c.relkind='p' OR c.relhassubclass THEN 'partitioned_or_inherited'
+SELECT c."schema", c."table",
+       CASE WHEN c.relkind IN ('r','p') THEN 'table'
+            WHEN c.relkind IN ('i','I') THEN 'index'
+            WHEN c.relkind='m' THEN 'materialized_view'
+            WHEN c.oid IS NOT NULL THEN 'other' ELSE '' END,
+       COALESCE(c.index_table::text,''), c.missing_schema, COALESCE(c.no_usage,false),
+       COALESCE(c.no_create,false), COALESCE(c.owns_schema,false), COALESCE(c.not_owner,false),
+       CASE WHEN c.oid IS NULL THEN 'not_visible'
+            WHEN c.relkind='p' OR c.relhassubclass THEN 'partitioned_or_inherited'
             WHEN c.relkind<>'r' THEN 'unsupported'
             WHEN c.reltuples<0 THEN 'unknown'
             ELSE 'estimated' END,
@@ -91,7 +104,8 @@ func readTableStats(ctx context.Context, tx *sql.Tx, refs []domain.TableRef) (st
 		var ref domain.TableRef
 		var s domain.TableStats
 		var dependencies []byte
-		if err := rows.Scan(&ref.Schema, &ref.Table, &s.Schema, &s.State, &s.Bytes, &s.Rows,
+		if err := rows.Scan(&ref.Schema, &ref.Table, &s.Kind, &s.IndexTable, &s.MissingSchema,
+			&s.NoUsage, &s.NoCreate, &s.OwnsSchema, &s.NotOwner, &s.State, &s.Bytes, &s.Rows,
 			&dependencies, &s.DependenciesPartial); err != nil {
 			return nil, fmt.Errorf("scan table statistics: %w", err)
 		}

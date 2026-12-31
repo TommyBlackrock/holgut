@@ -8,17 +8,8 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
-func assessPending(pending []domain.Migration, lookup TableLookup) error {
-	var refs []domain.TableRef
-	seen := make(map[domain.TableRef]bool)
-	for _, m := range pending {
-		for _, r := range m.UpRisks {
-			if r.Table != "" && r.Operation != "CREATE TABLE" && !seen[r.TableRef] {
-				seen[r.TableRef] = true
-				refs = append(refs, r.TableRef)
-			}
-		}
-	}
+func assessPending(pending []domain.Migration, history History, lookup TableLookup) error {
+	refs := previewNames(pending, history)
 	var stats map[domain.TableRef]domain.TableStats
 	if len(refs) > 0 {
 		var err error
@@ -27,21 +18,23 @@ func assessPending(pending []domain.Migration, lookup TableLookup) error {
 			return fmt.Errorf("assess pending tables: %w", err)
 		}
 	}
+	objects := newPreviewObjects(stats)
 	for i := range pending {
 		m := &pending[i]
 		// The plan owns its estimates; never modify slices held by a Source.
 		m.UpRisks = slices.Clone(m.UpRisks)
 		for j := range m.UpRisks {
 			r := &m.UpRisks[j]
-			if r.Table == "" || r.Operation == "CREATE TABLE" {
+			if r.Table == "" {
 				continue
 			}
-			s, ok := stats[r.TableRef]
-			if !ok {
-				r.Statistics = "not_visible"
+			ref, s, planned := objects.resolve(*r, history)
+			r.Schema = ref.Schema
+			r.ObjectCheck = objects.check(*r, s, planned)
+			if r.Operation == "CREATE TABLE" {
 				continue
 			}
-			r.Schema, r.Statistics = s.Schema, s.State
+			r.Statistics = s.State
 			r.EstimatedBytes, r.EstimatedRows = s.Bytes, s.Rows
 			r.Dependencies = slices.Clone(s.Dependencies)
 			r.DependenciesPartial = s.DependenciesPartial

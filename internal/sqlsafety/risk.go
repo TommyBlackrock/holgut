@@ -51,9 +51,13 @@ func Assess(tokens []sqlparser.Token, codes []string) []domain.OperationRisk {
 			r.Recommendation = "Monitor build progress and check index validity after interruption."
 		}
 		if s[i:].starts("IF", "NOT", "EXISTS") {
+			r.Guard = "IF NOT EXISTS"
 			i += 3
 		}
 		if s.at(i) != "ON" {
+			if i < len(s) {
+				r.IndexName = s[i].Identifier()
+			}
 			i++
 		}
 		if s.at(i) != "ON" {
@@ -63,6 +67,7 @@ func Assess(tokens []sqlparser.Token, codes []string) []domain.OperationRisk {
 	case s.starts("CREATE", "TABLE"):
 		i = 2
 		if s[i:].starts("IF", "NOT", "EXISTS") {
+			r.Guard = "IF NOT EXISTS"
 			i += 3
 		}
 		r.Operation, r.Lock, r.Level, r.Rewrite = "CREATE TABLE", accessExclusive, "low", "not_expected"
@@ -98,6 +103,7 @@ func Assess(tokens []sqlparser.Token, codes []string) []domain.OperationRisk {
 		return []domain.OperationRisk{r}
 	}
 	if s[i:].starts("IF", "EXISTS") {
+		r.Guard = "IF EXISTS"
 		i += 2
 	}
 	var risks []domain.OperationRisk

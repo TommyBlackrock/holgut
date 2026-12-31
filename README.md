@@ -318,8 +318,9 @@ operation. The estimates describe the whole table, not the rows a write will tou
 Missing estimates are `null`, not zero. Check `statistics`: `unknown` for missing
 statistics, `not_visible` for a missing or inaccessible name, `unresolved` for
 an unparsed target, `partitioned_or_inherited` for parents, `unsupported` for
-other relation kinds, or `not_applicable` when no lookup is needed. Holgut does
-not simulate earlier DDL in the plan, inspect trigger effects or run Go callbacks.
+other relation kinds, `planned` for a name changed earlier in the plan, or
+`not_applicable` when no estimate is needed. Holgut does not predict future
+row counts, inspect trigger effects or run Go callbacks.
 Unclassified operations and Go steps are `unknown`; a known `high` or `critical`
 operation still takes precedence over `unknown` in a mixed step.
 
@@ -360,6 +361,41 @@ partitioned tables. It does not follow chains of views, expand a parent's
 partitions, or predict which objects a particular column change or `CASCADE`
 will affect. A listed dependency is a reason to review the operation, not a
 guaranteed blocker. It does not change the risk level or `--strict` behavior.
+
+### PostgreSQL object checks
+
+`plan`, `up --dry-run` and `preflight` check names for recognized `CREATE TABLE`,
+`ALTER TABLE`, `DROP TABLE` and `CREATE [UNIQUE] INDEX [CONCURRENTLY]` statements.
+For example, if one pending migration creates `orders` and the next alters it,
+the second operation reports `object: present (planned): Target table found.`
+No migration SQL runs during this check.
+
+In JSON, read `pending[].risks[].object_check` (`OperationRisk.ObjectCheck` in Go).
+An omitted check means the operation or target was not recognized for this check.
+`planned: true` means an earlier pending statement affects the result.
+
+| Status | Meaning |
+| --- | --- |
+| `available` | The proposed table or explicit index name is free. |
+| `present` | The required target exists. For an unnamed index only the target is checked. |
+| `name_taken` | A relation already occupies the proposed name. |
+| `missing` / `missing_schema` | The required relation or the explicitly named schema was not found. |
+| `wrong_kind` | The name resolves to a different kind of relation. |
+| `guarded` | A statement-level `IF EXISTS` or `IF NOT EXISTS` covers the missing or occupied name. |
+| `permission_denied` / `unknown` | A required privilege is missing, or the role cannot inspect the name. |
+
+Unqualified table creation uses the current schema. Existing targets follow
+the effective [search path](https://www.postgresql.org/docs/16/ddl-schemas.html).
+An [index name](https://www.postgresql.org/docs/16/sql-createindex.html) is checked
+in its table's schema. `IF NOT EXISTS` does not verify definitions or cover a
+missing index target. The stricter `NoTransaction` execution checks still apply.
+
+Holgut tracks explicit table creation, table drops and named index creation
+in pending Up order, assuming earlier statements succeed. It does not model
+renames, standalone index drops, implicit indexes, schema or search path changes,
+dynamic SQL or cascading effects. Checks use the preview role's schema access
+and ownership, not every privilege a statement may require. They are advisory:
+they do not change exit codes, `--strict`, or migration execution.
 
 ### Resolving migration conflicts
 
