@@ -330,6 +330,37 @@ Holgut conservatively reports `ACCESS EXCLUSIVE`; actual
 subcommands. Risk levels do not change exit codes, `--strict` or execution.
 Safety exceptions suppress matching findings, not the risk assessment.
 
+### PostgreSQL dependencies
+
+Before dropping or altering a table, check which objects refer to it. For
+example, a preview of `DROP TABLE sales.customers` might include:
+
+```text
+    dependencies: 3
+      foreign_key schema="sales" name="orders" constraint="orders_customer_fk"
+      materialized_view schema="reports" name="customer_totals"
+      view schema="sales" name="active_customers"
+```
+
+`plan`, `up --dry-run` and `preflight` return these objects in
+`pending[].risks[].dependencies` (`OperationRisk.Dependencies` in Go).
+For an incoming [foreign key](https://www.postgresql.org/docs/16/catalog-pg-constraint.html),
+`name` identifies the referencing table. Each constraint is listed separately.
+Views and materialized views appear once per target, even if they reference
+several columns. The lookup shares the statistics query and read-only snapshot.
+
+- `[]` means no visible dependencies of these kinds were found.
+- `dependencies_partial: true` means the role lacks schema `USAGE` for some
+  dependent objects. Their names are withheld even when the visible list is empty.
+- `null` means the target was not checked, for example a new, missing,
+  inaccessible or unsupported relation.
+
+This is a table-level inventory of **direct** references to ordinary and
+partitioned tables. It does not follow chains of views, expand a parent's
+partitions, or predict which objects a particular column change or `CASCADE`
+will affect. A listed dependency is a reason to review the operation, not a
+guaranteed blocker. It does not change the risk level or `--strict` behavior.
+
 ### Resolving migration conflicts
 
 After merging branches, run `holgut validate` on the combined directory, then

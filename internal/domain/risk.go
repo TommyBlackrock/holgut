@@ -8,9 +8,20 @@ type TableRef struct {
 
 // TableStats describes the pre-migration catalog, not a simulated schema.
 type TableStats struct {
-	Schema      string
-	State       string
-	Bytes, Rows *int64
+	Schema              string
+	State               string
+	Bytes, Rows         *int64
+	Dependencies        []Dependency
+	DependenciesPartial bool
+}
+
+// Dependency identifies an object directly referencing the target table.
+// For foreign_key, Name is the referencing table and Constraint is its FK.
+type Dependency struct {
+	Kind       string `json:"kind"`
+	Schema     string `json:"schema"`
+	Name       string `json:"name"`
+	Constraint string `json:"constraint,omitempty"`
 }
 
 // OperationRisk is advisory. A nil estimate is different from zero.
@@ -24,5 +35,8 @@ type OperationRisk struct {
 	Statistics     string `json:"statistics"`
 	EstimatedBytes *int64 `json:"estimated_bytes"`
 	EstimatedRows  *int64 `json:"estimated_rows"`
-	Recommendation string `json:"recommendation"`
+	// Nil means not checked; an empty slice means no visible dependencies.
+	Dependencies        []Dependency `json:"dependencies"`
+	DependenciesPartial bool         `json:"dependencies_partial,omitempty"`
+	Recommendation      string       `json:"recommendation"`
 }

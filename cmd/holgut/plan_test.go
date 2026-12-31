@@ -57,6 +57,11 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 		Operation: "TRUNCATE", Line: 2, Level: "critical", Lock: "ACCESS EXCLUSIVE",
 		Rewrite: "not_expected", Statistics: "estimated", EstimatedBytes: &size,
 		EstimatedRows: &rows, Recommendation: "Review recovery.",
+		DependenciesPartial: true,
+		Dependencies: []holgut.Dependency{
+			{Kind: "foreign_key", Schema: "sales", Name: "orders", Constraint: "fk_item"},
+			{Kind: "view", Schema: "app", Name: "stock\nreport"},
+		},
 	}
 	r.Schema, r.Table = "app", "items"
 	plan.Pending[0].Risks = []holgut.OperationRisk{r}
@@ -65,7 +70,11 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 		if code != exitSuccess || diag != "" {
 			t.Fatalf("%v: %d %q", args, code, diag)
 		}
-		for _, part := range []string{"risk: critical", `schema="app" table="items"`, "lock=ACCESS EXCLUSIVE", "estimated_bytes=32768 estimated_rows=0", "Review recovery."} {
+		for _, part := range []string{
+			"risk: critical", `schema="app" table="items"`, "lock=ACCESS EXCLUSIVE",
+			"estimated_bytes=32768 estimated_rows=0", "Review recovery.", "dependencies: 2 visible (partial)",
+			`foreign_key schema="sales" name="orders" constraint="fk_item"`, `view schema="app" name="stock\nreport"`,
+		} {
 			if !strings.Contains(out, part) {
 				t.Errorf("%v: missing %q in %q", args, part, out)
 			}
@@ -75,6 +84,32 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 		if code != exitSuccess || diag != "" || json.Unmarshal([]byte(out), &decoded) != nil || len(decoded.Pending) != 1 ||
 			decoded.Pending[0].RiskLevel != "critical" || len(decoded.Pending[0].Risks) != 1 || decoded.Pending[0].Risks[0].Table != "items" {
 			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+		got := decoded.Pending[0].Risks[0]
+		if !got.DependenciesPartial || !slices.Equal(got.Dependencies, r.Dependencies) ||
+			!strings.Contains(out, `"dependencies_partial":true`) || !strings.Contains(out, `"constraint":"fk_item"`) {
+			t.Errorf("%v: incomplete dependency report: %s", args, out)
+		}
+	}
+}
+
+func TestDependencyCoverageInPlan(t *testing.T) {
+	for _, tc := range []struct {
+		deps       []holgut.Dependency
+		text, json string
+	}{
+		{nil, "dependencies: not checked", `"dependencies":null`},
+		{[]holgut.Dependency{}, "dependencies: 0", `"dependencies":[]`},
+	} {
+		plan := samplePlan()
+		r := holgut.OperationRisk{Operation: "DROP TABLE", Dependencies: tc.deps}
+		r.Table = "orders"
+		plan.Pending[0].Risks = []holgut.OperationRisk{r}
+		for format, want := range map[string]string{"text": tc.text, "json": tc.json} {
+			var out bytes.Buffer
+			if err := writePlan(&out, format, plan); err != nil || !strings.Contains(out.String(), want) {
+				t.Errorf("want %s in %s: %v", want, out.String(), err)
+			}
 		}
 	}
 }

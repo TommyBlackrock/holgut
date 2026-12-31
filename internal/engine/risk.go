@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/TommyBlackrock/holgut/internal/domain"
 )
@@ -42,6 +43,19 @@ func assessPending(pending []domain.Migration, lookup TableLookup) error {
 			}
 			r.Schema, r.Statistics = s.Schema, s.State
 			r.EstimatedBytes, r.EstimatedRows = s.Bytes, s.Rows
+			r.Dependencies = slices.Clone(s.Dependencies)
+			r.DependenciesPartial = s.DependenciesPartial
+			if r.DependenciesPartial {
+				appendAdvice(r, "Some dependencies are hidden. Review with a role that has schema access.")
+			}
+			if len(r.Dependencies) != 0 {
+				switch r.Operation {
+				case "DROP TABLE", "ALTER TABLE":
+					appendAdvice(r, "Check affected columns and dependent objects before changing the schema.")
+				case "TRUNCATE", "DELETE", "UPDATE":
+					appendAdvice(r, "Review foreign key actions and downstream data consumers.")
+				}
+			}
 			// Advisory thresholds, not a prediction of execution time.
 			if s.Bytes != nil && *s.Bytes >= 1<<30 || s.Rows != nil && *s.Rows >= 1_000_000 {
 				switch r.Level {
@@ -50,9 +64,16 @@ func assessPending(pending []domain.Migration, lookup TableLookup) error {
 				case "high":
 					r.Level = "critical"
 				}
-				r.Recommendation += " Large table: rehearse with representative data and monitor lock waits."
+				appendAdvice(r, "Large table: rehearse with representative data and monitor lock waits.")
 			}
 		}
 	}
 	return nil
+}
+
+func appendAdvice(r *domain.OperationRisk, advice string) {
+	if r.Recommendation != "" {
+		r.Recommendation = strings.TrimSuffix(r.Recommendation, ".") + ". "
+	}
+	r.Recommendation += advice
 }
