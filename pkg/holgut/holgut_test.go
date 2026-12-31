@@ -77,6 +77,10 @@ func TestOpenRejectsEmptyDSN(t *testing.T) {
 func TestNilMigratorMethodsReturnError(t *testing.T) {
 	var migrator *Migrator
 
+	if _, err := migrator.Plan(t.Context()); !errors.Is(err, ErrNilMigrator) {
+		t.Fatalf("Plan() error = %v, want ErrNilMigrator", err)
+	}
+
 	if _, err := migrator.Up(context.Background()); !errors.Is(err, ErrNilMigrator) {
 		t.Fatalf("Up() error = %v, want ErrNilMigrator", err)
 	}

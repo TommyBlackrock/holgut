@@ -1,0 +1,75 @@
+package holgut
+
+import (
+	"context"
+
+	"github.com/TommyBlackrock/holgut/internal/engine"
+)
+
+// Plan is a read-only snapshot, not an executable or cached migration plan.
+type Plan struct {
+	Database        string     `json:"database"`
+	Schema          string     `json:"schema"`
+	SearchPath      []string   `json:"search_path"`
+	HasHistory      bool       `json:"has_history"`
+	UntrackedSchema bool       `json:"untracked_schema"`
+	CurrentVersion  string     `json:"current_version"`
+	TargetVersion   string     `json:"target_version"`
+	Pending         []PlanStep `json:"pending"`
+}
+
+// PlanStep describes a pending migration without the SQL body or Go callback.
+type PlanStep struct {
+	Version  string        `json:"version"`
+	Name     string        `json:"name"`
+	Type     MigrationType `json:"type"`
+	Checksum string        `json:"checksum"`
+	Findings []PlanFinding `json:"findings"`
+}
+
+// PlanFinding describes a safety check in a pending Up section.
+type PlanFinding struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Column    int    `json:"column"`
+	Code      string `json:"code"`
+	Severity  string `json:"severity"`
+	Direction string `json:"direction"`
+	Message   string `json:"message"`
+}
+
+// Plan previews Up without executing migrations or creating history. If a
+// transaction-control statement blocks execution, the plan accompanies the error.
+func (m *Migrator) Plan(ctx context.Context) (Plan, error) {
+	if m == nil || m.engine == nil {
+		return Plan{}, ErrNilMigrator
+	}
+	plan, err := m.engine.Plan(ctx)
+	if err != nil && plan.Pending == nil {
+		return Plan{}, err
+	}
+	return publicPlan(plan), err
+}
+
+func publicPlan(p engine.Plan) Plan {
+	plan := Plan{
+		Database: p.History.Database, Schema: p.History.Schema, SearchPath: p.History.SearchPath,
+		HasHistory: p.History.HasHistory, UntrackedSchema: p.History.UntrackedSchema,
+		CurrentVersion: p.CurrentVersion, TargetVersion: p.TargetVersion,
+		Pending: make([]PlanStep, 0, len(p.Pending)),
+	}
+	for _, m := range p.Pending {
+		step := PlanStep{
+			Version: m.Version, Name: m.Name, Type: MigrationType(m.Type), Checksum: m.Checksum,
+			Findings: make([]PlanFinding, 0, len(m.UpFindings)),
+		}
+		for _, f := range m.UpFindings {
+			step.Findings = append(step.Findings, PlanFinding{
+				Path: f.Path, Line: f.Line, Column: f.Column, Direction: "up",
+				Code: f.Code, Severity: f.Severity, Message: f.Message,
+			})
+		}
+		plan.Pending = append(plan.Pending, step)
+	}
+	return plan
+}

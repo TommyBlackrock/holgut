@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -22,6 +25,7 @@ const (
 )
 
 type migrator interface {
+	Plan(context.Context) (holgut.Plan, error)
 	Up(context.Context) (holgut.Report, error)
 	Down(context.Context) (holgut.Report, error)
 	Redo(context.Context) (holgut.Report, error)
@@ -82,7 +86,9 @@ func (a app) run(ctx context.Context, args []string) int {
 	switch command {
 	case "create":
 		return a.runCreate(commandArgs)
-	case "up", "down", "redo", "status", "dbversion":
+	case "validate":
+		return a.runValidate(ctx, commandArgs)
+	case "plan", "up", "down", "redo", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
 		writef(a.stderr, "unknown command %q\n", command)
@@ -135,23 +141,47 @@ func (a app) runCreate(args []string) int {
 }
 
 func (a app) runDatabaseCommand(ctx context.Context, command string, args []string) int {
-	if hasHelp(args) {
+	if len(args) == 1 && args[0] == "help" {
 		a.printUsage()
 
 		return exitSuccess
 	}
 
+	var dryRun, strict bool
+	format := "text"
 	cfg, rest, err := config.Load(config.LoadOptions{
 		Args:       args,
 		RequireDSN: true,
 		LookupEnv:  a.lookupEnv,
+		RegisterFlags: func(flags *flag.FlagSet) {
+			if command == "up" {
+				flags.BoolVar(&dryRun, "dry-run", false, "preview migrations without applying them")
+			}
+			if command == "plan" || command == "up" {
+				flags.StringVar(&format, "format", "text", "plan output: text or json")
+				flags.BoolVar(&strict, "strict", false, "fail on plan warnings")
+			}
+		},
 	})
+	if errors.Is(err, flag.ErrHelp) {
+		a.printUsage()
+		return exitSuccess
+	}
 	if err != nil {
 		writef(a.stderr, "config error: %v\n", err)
 
 		return exitUsage
 	}
 
+	preview := command == "plan" || dryRun
+	if command == "up" && !preview && hasPreviewFlag(args) {
+		writeln(a.stderr, "usage error: preview flags require up --dry-run")
+		return exitUsage
+	}
+	if preview && (format != "text" && format != "json" || cfg.MigrationsDir == "") {
+		writeln(a.stderr, "usage error: plan requires a non-empty directory and --format text or json")
+		return exitUsage
+	}
 	if len(rest) != 0 {
 		writef(a.stderr, "usage error: %s does not accept positional arguments\n", command)
 		a.printUsage()
@@ -176,7 +206,12 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitError
 	}
 
-	code := a.executeDatabaseCommand(ctx, command, m)
+	var code int
+	if preview {
+		code = a.runPlan(ctx, m, format, strict, cfg.SafetyExceptions)
+	} else {
+		code = a.executeDatabaseCommand(ctx, command, m)
+	}
 	if err := m.Close(); err != nil {
 		writef(a.stderr, "close database: %v\n", err)
 
@@ -184,6 +219,19 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	return code
+}
+
+// Inspect the original arguments as well: flag.Parse can consume --dry-run
+// as the value of a preceding string flag such as --dir. Never apply in that case.
+func hasPreviewFlag(args []string) bool {
+	for _, arg := range args {
+		name, _, _ := strings.Cut(arg, "=")
+		switch name {
+		case "--dry-run", "-dry-run", "--format", "-format", "--strict", "-strict":
+			return true
+		}
+	}
+	return false
 }
 
 func (a app) executeDatabaseCommand(ctx context.Context, command string, m migrator) int {
@@ -282,7 +330,9 @@ func (a app) printStatus(rows []holgut.StatusRow) error {
 func (a app) printUsage() {
 	writeln(a.stderr, `Usage:
   holgut create [flags] <name>
-  holgut up [flags]
+  holgut validate [flags] [--format text|json] [--strict]
+  holgut plan [flags] [--format text|json] [--strict]
+  holgut up [flags] [--dry-run [--format text|json] [--strict]]
   holgut down [flags]
   holgut redo [flags]
   holgut status [flags]
@@ -294,7 +344,12 @@ Flags:
   --dir <path>                    migrations directory, default ./migrations
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
-  --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s`)
+  --advisory-lock-timeout <dur>   wait for a migration lock (up/down/redo), default 30s
+
+Validation and planning:
+  --dry-run                       preview up without applying migrations
+  --format <text|json>            validation or plan output, default text
+  --strict                        fail on warnings as well as errors`)
 }
 
 func writef(writer io.Writer, format string, args ...any) {

@@ -79,13 +79,11 @@ func (e *Engine) runLocked(
 }
 
 func up(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
-	var report Report
-	pending, err := planUp(migrations, applied)
+	pending, err := checkedPlanUp(migrations, applied)
+	report := Report{Planned: pending}
 	if err != nil {
-		return report, fmt.Errorf("plan migrations: %w", err)
+		return report, err
 	}
-
-	report.Planned = pending
 
 	for _, migration := range pending {
 		startedAt := time.Now()
@@ -127,6 +125,10 @@ func down(ctx context.Context, store Store, migrations []domain.Migration, appli
 
 	report.Planned = []domain.Migration{migration}
 
+	if migration.DownBlocked != nil {
+		return report, migration.DownBlocked
+	}
+
 	startedAt := time.Now()
 
 	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
@@ -164,6 +166,11 @@ func redo(ctx context.Context, store Store, migrations []domain.Migration, appli
 	}
 
 	report.Planned = []domain.Migration{migration}
+
+	// Do not roll back a working version if its reapplication is blocked.
+	if err := errors.Join(migration.DownBlocked, migration.UpBlocked); err != nil {
+		return report, err
+	}
 
 	downStartedAt := time.Now()
 	err = store.WithTx(ctx, func(ctx context.Context, tx TxStore) error {

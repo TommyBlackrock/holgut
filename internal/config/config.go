@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
+	"github.com/TommyBlackrock/holgut/internal/sqlsafety"
 )
 
 const (
@@ -51,6 +55,15 @@ type Config struct {
 	ConfigPath          string
 	AdvisoryLockTimeout time.Duration
 	ValidateUTF8        bool
+	SafetyExceptions    []SafetyException
+}
+
+// SafetyException acknowledges a warning in one direction of one file.
+type SafetyException struct {
+	File      string           `yaml:"file"`
+	Direction domain.Direction `yaml:"direction"`
+	Code      string           `yaml:"code"`
+	Reason    string           `yaml:"reason"`
 }
 
 // LoadOptions controls how Config is loaded.
@@ -58,14 +71,17 @@ type LoadOptions struct {
 	Args       []string
 	RequireDSN bool
 	LookupEnv  func(string) (string, bool)
+	// RegisterFlags adds command-specific flags to the shared parser.
+	RegisterFlags func(*flag.FlagSet)
 }
 
 type fileConfig struct {
-	DSN                 *string `yaml:"dsn"`
-	MigrationsDir       *string `yaml:"migrations_dir"`
-	MigrationsType      *string `yaml:"migrations_type"`
-	AdvisoryLockTimeout *string `yaml:"advisory_lock_timeout"`
-	ValidateUTF8        *bool   `yaml:"validate_utf8"`
+	SafetyExceptions    []SafetyException `yaml:"safety_exceptions"`
+	DSN                 *string           `yaml:"dsn"`
+	MigrationsDir       *string           `yaml:"migrations_dir"`
+	MigrationsType      *string           `yaml:"migrations_type"`
+	AdvisoryLockTimeout *string           `yaml:"advisory_lock_timeout"`
+	ValidateUTF8        *bool             `yaml:"validate_utf8"`
 }
 
 type flagValues struct {
@@ -85,7 +101,7 @@ func Load(opts LoadOptions) (Config, []string, error) {
 		lookupEnv = os.LookupEnv
 	}
 
-	values, rest, err := parseFlags(opts.Args)
+	values, rest, err := parseFlags(opts)
 	if err != nil {
 		return Config{}, nil, err
 	}
@@ -118,7 +134,7 @@ func defaultConfig() Config {
 	}
 }
 
-func parseFlags(args []string) (flagValues, []string, error) {
+func parseFlags(opts LoadOptions) (flagValues, []string, error) {
 	values := flagValues{
 		visited: make(map[string]struct{}),
 	}
@@ -133,7 +149,10 @@ func parseFlags(args []string) (flagValues, []string, error) {
 	values.advisoryLockTimeout = fs.String("advisory-lock-timeout", "", "advisory lock wait timeout")
 	values.validateUTF8 = fs.Bool("validate-utf8", true, "validate SQL migration files as UTF-8")
 
-	if err := fs.Parse(args); err != nil {
+	if opts.RegisterFlags != nil {
+		opts.RegisterFlags(fs)
+	}
+	if err := fs.Parse(opts.Args); err != nil {
 		return flagValues{}, nil, fmt.Errorf("parse flags: %w", err)
 	}
 
@@ -194,6 +213,7 @@ func applyFileConfig(cfg *Config, path string, lookupEnv func(string) (string, b
 	if fileCfg.ValidateUTF8 != nil {
 		cfg.ValidateUTF8 = *fileCfg.ValidateUTF8
 	}
+	cfg.SafetyExceptions = fileCfg.SafetyExceptions
 
 	return nil
 }
@@ -232,6 +252,20 @@ func validate(cfg Config, requireDSN bool) error {
 
 	if requireDSN && strings.TrimSpace(cfg.DSN) == "" {
 		return ErrMissingDSN
+	}
+
+	for i, exception := range cfg.SafetyExceptions {
+		switch {
+		case filepath.Base(exception.File) != exception.File || !strings.HasSuffix(exception.File, ".sql") ||
+			strings.ContainsAny(exception.File, "*?[]\\"):
+			return fmt.Errorf("safety_exceptions[%d]: expected a single SQL filename", i)
+		case exception.Direction != domain.DirectionUp && exception.Direction != domain.DirectionDown:
+			return fmt.Errorf("safety_exceptions[%d]: direction must be up or down", i)
+		case !sqlsafety.IsWarning(exception.Code):
+			return fmt.Errorf("safety_exceptions[%d]: expected a suppressible SQL warning code", i)
+		case strings.TrimSpace(exception.Reason) == "":
+			return fmt.Errorf("safety_exceptions[%d]: a reason is required", i)
+		}
 	}
 
 	return nil

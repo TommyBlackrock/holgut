@@ -1,0 +1,146 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/TommyBlackrock/holgut/pkg/holgut"
+)
+
+func samplePlan() holgut.Plan {
+	return holgut.Plan{
+		Database: "db", Schema: "app", SearchPath: []string{"pg_catalog", "app"},
+		HasHistory: true, CurrentVersion: "20261231000001", TargetVersion: "20261231000002",
+		Pending: []holgut.PlanStep{{
+			Version: "20261231000002", Name: "cleanup", Type: holgut.MigrationTypeSQL, Checksum: "abc",
+			Findings: []holgut.PlanFinding{{
+				Path: "migrations/20261231000002_cleanup.sql", Line: 2, Column: 1,
+				Code: "HG004_TRUNCATE", Direction: "up", Severity: "warn", Message: "all rows",
+			}},
+		}},
+	}
+}
+
+func runPreview(t *testing.T, m *fakeMigrator, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	app := newTestApp(&stdout, &stderr)
+	app.open = func(_ context.Context, dsn string, _ holgut.Options) (migrator, error) {
+		if dsn != "private-target" {
+			t.Fatal("unexpected DSN")
+		}
+		return m, nil
+	}
+	code := app.run(t.Context(), append(args, "--dsn", "private-target"))
+	if m.planCalls != 1 || m.upCalls != 0 || m.closeCalls != 1 {
+		t.Fatalf("%v: Plan=%d Up=%d Close=%d", args, m.planCalls, m.upCalls, m.closeCalls)
+	}
+	if strings.Contains(stdout.String()+stderr.String(), "private-target") {
+		t.Fatal("DSN leaked")
+	}
+	return code, stdout.String(), stderr.String()
+}
+
+func TestPlanAndDryRunAreEquivalent(t *testing.T) {
+	for _, format := range []string{"text", "json"} {
+		code, out, diag := runPreview(t, &fakeMigrator{plan: samplePlan()}, "plan", "--format", format)
+		if code != exitSuccess || diag != "" || !strings.Contains(out, "HG004_TRUNCATE") {
+			t.Fatalf("plan: %d %q %q", code, out, diag)
+		}
+		for _, args := range [][]string{
+			{"up", "--format", format, "--dry-run"},
+			{"up", "--dry-run", "--strict", "--format", format},
+			{"plan", "--strict", "--format", format},
+		} {
+			got, text, stderr := runPreview(t, &fakeMigrator{plan: samplePlan()}, args...)
+			want := exitSuccess
+			if slices.Contains(args, "--strict") {
+				want = exitError
+			}
+			if text != out || stderr != "" || got != want {
+				t.Fatalf("%v: %d %q %q", args, got, text, stderr)
+			}
+		}
+		if format == "json" {
+			var plan holgut.Plan
+			if err := json.Unmarshal([]byte(out), &plan); err != nil || len(plan.Pending) != 1 ||
+				plan.Pending[0].Version != plan.TargetVersion || plan.CurrentVersion != "20261231000001" {
+				t.Fatalf("JSON plan: %s, %v", out, err)
+			}
+		}
+	}
+}
+
+func TestPlanSafetyException(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "holgut.yaml")
+	const yaml = "safety_exceptions:\n  - file: 20261231000002_cleanup.sql\n    direction: up\n    code: HG004_TRUNCATE\n    reason: Clear staging\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := runPreview(t, &fakeMigrator{plan: samplePlan()}, "plan", "--config", path, "--strict")
+	if code != exitSuccess || diag != "" || strings.Contains(out, "HG004_TRUNCATE") {
+		t.Fatalf("unexpected exception output: %d %q %q", code, out, diag)
+	}
+}
+
+func TestPlanFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    fakeMigrator
+		want string
+	}{
+		{"read", fakeMigrator{planErr: errors.New("unavailable")}, "plan failed: unavailable\n"},
+		{"close", fakeMigrator{plan: samplePlan(), closeErr: errors.New("close")}, "close database: close\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, diag := runPreview(t, &tc.m, "up", "--dry-run")
+			if code != exitError || diag != tc.want || tc.m.planErr != nil && out != "" {
+				t.Fatalf("exit %d output %q diagnostics %q", code, out, diag)
+			}
+		})
+	}
+	m := &fakeMigrator{plan: samplePlan(), planErr: holgut.ErrTransactionControl}
+	m.plan.Pending[0].Findings[0].Code = "HG010_TRANSACTION_CONTROL"
+	m.plan.Pending[0].Findings[0].Severity = "error"
+	code, out, diag := runPreview(t, m, "plan", "--format=json")
+	if code != exitError || diag != "" || !json.Valid([]byte(out)) || !strings.Contains(out, "HG010_TRANSACTION_CONTROL") {
+		t.Fatalf("blocked plan: %d %q %q", code, out, diag)
+	}
+	untracked := holgut.Plan{UntrackedSchema: true}
+	code, out, diag = runPreview(t, &fakeMigrator{plan: untracked}, "plan", "--strict")
+	if code != exitError || diag != "" || !strings.Contains(out, "no baseline assumed") {
+		t.Fatalf("untracked schema: %d %q %q", code, out, diag)
+	}
+}
+
+func TestPlanUsageBeforeOpen(t *testing.T) {
+	for _, args := range [][]string{
+		{"plan"}, {"up", "--dry-run"}, {"plan", "--dsn", "db", "extra"},
+		{"plan", "--dsn", "db", "--format", "help"}, {"up", "--dsn", "db", "--dry-run=false"},
+		{"up", "--dsn", "db", "--dry-run", "--format", "xml"},
+		{"up", "--dsn", "db", "--format", "json"}, {"down", "--dsn", "db", "--dry-run"},
+		{"up", "--dsn", "db", "--dir", "--dry-run"},
+		{"plan", "--dsn", "db", "--type", "go"}, {"plan", "--dsn", "db", "--dir="},
+	} {
+		code, out, diag := runOffline(t, args...)
+		if code != exitUsage || out != "" || diag == "" {
+			t.Errorf("%v: %d %q %q", args, code, out, diag)
+		}
+	}
+}
+
+func TestPlanWriteError(t *testing.T) {
+	want := errors.New("broken output")
+	for _, format := range []string{"text", "json"} {
+		if err := writePlan(brokenOutput{want}, format, samplePlan()); !errors.Is(err, want) {
+			t.Errorf("%s write error = %v", format, err)
+		}
+	}
+}

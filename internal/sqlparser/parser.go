@@ -4,6 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/TommyBlackrock/holgut/internal/domain"
 )
 
 const (
@@ -18,129 +22,137 @@ type Sections struct {
 	Down string
 }
 
-type section uint8
+// Problem locates a structural error in the original file, using one-based coordinates.
+type Problem struct {
+	Line, Column  int
+	Code, Message string
+}
 
-const (
-	sectionNone section = iota
-	sectionUp
-	sectionDown
-)
+func (p Problem) Error() string {
+	return fmt.Sprintf("%s at %d:%d: %s", ErrInvalidFormat, p.Line, p.Column, p.Message)
+}
+
+func (p Problem) Unwrap() error { return ErrInvalidFormat }
 
 func Parse(input string) (Sections, error) {
-	input = strings.ReplaceAll(input, "\r\n", "\n")
-	lines := strings.Split(input, "\n")
+	sections, problems := Inspect(input)
+	if len(problems) != 0 {
+		return Sections{}, problems[0]
+	}
+	return sections, nil
+}
 
-	var (
-		current     section
-		upBuilder   strings.Builder
-		downBuilder strings.Builder
-		upFound     bool
-		downFound   bool
-	)
+// Inspect returns all structural problems without splitting SQL statements.
+func Inspect(input string) (Sections, []Problem) {
+	return InspectStatements(input, nil)
+}
 
-	for index, line := range lines {
-		lineNumber := index + 1
+// Token holds an unquoted keyword or punctuation and one-based source coordinates.
+// Quoted identifiers and literal values are represented by a placeholder.
+type Token struct {
+	Text         string
+	Line, Column int
+}
 
-		switch strings.TrimSpace(line) {
-		case upDirective:
-			if upFound {
-				return Sections{}, fmt.Errorf(
-					"%w: duplicate %q directive at line %d",
-					ErrInvalidFormat,
-					upDirective,
-					lineNumber,
-				)
-			}
-			if downFound {
-				return Sections{}, fmt.Errorf(
-					"%w: %q directive found after %q directive at line %d",
-					ErrInvalidFormat,
-					upDirective,
-					downDirective,
-					lineNumber,
-				)
-			}
+// InspectStatements exposes a temporary token slice for static checks only.
+// INSERT and VALUES are represented by their leading command.
+// Execution always uses the original section, never the token stream.
+func InspectStatements(input string, visit func(domain.Direction, []Token)) (Sections, []Problem) {
+	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
+	var problems []Problem
+	add := func(line int, code, message string) {
+		text := lines[line-1]
+		indent := len(text) - len(strings.TrimLeftFunc(text, unicode.IsSpace))
+		problems = append(problems, Problem{line, utf8.RuneCountInString(text[:indent]) + 1, code, message})
+	}
 
-			upFound = true
-			current = sectionUp
-
-		case downDirective:
-			if !upFound {
-				return Sections{}, fmt.Errorf(
-					"%w: %q directive found before %q directive at line %d",
-					ErrInvalidFormat,
-					downDirective,
-					upDirective,
-					lineNumber,
-				)
-			}
-			if downFound {
-				return Sections{}, fmt.Errorf(
-					"%w: duplicate %q directive at line %d",
-					ErrInvalidFormat,
-					downDirective,
-					lineNumber,
-				)
-			}
-
-			downFound = true
-			current = sectionDown
-
-		default:
-			switch current {
-			case sectionNone:
-				if strings.TrimSpace(line) != "" {
-					return Sections{}, fmt.Errorf(
-						"%w: content before %q at line %d",
-						ErrInvalidFormat,
-						upDirective,
-						lineNumber,
-					)
+	var state lexicalState
+	var direction domain.Direction
+	var statement statementTokens
+	flush := func() {
+		if visit != nil && len(statement.tokens) != 0 {
+			visit(direction, statement.tokens)
+		}
+		statement = statementTokens{tokens: statement.tokens[:0]}
+	}
+	var up, down int
+	var before, upSQL, downSQL bool
+	for i, line := range lines {
+		n := i + 1
+		if state.outside() && statement.atomicDepth == 0 {
+			switch strings.TrimSpace(line) {
+			case "":
+				continue
+			case upDirective:
+				if up != 0 {
+					add(n, "HG_DUPLICATE_UP", "duplicate "+upDirective+" directive")
+				} else {
+					up = n
+					direction = domain.DirectionUp
 				}
-			case sectionUp:
-				upBuilder.WriteString(line)
-				upBuilder.WriteByte('\n')
-			case sectionDown:
-				downBuilder.WriteString(line)
-				downBuilder.WriteByte('\n')
+				continue
+			case downDirective:
+				switch {
+				case up == 0:
+					add(n, "HG_DIRECTIVE_ORDER", downDirective+" must follow "+upDirective)
+				case down != 0:
+					add(n, "HG_DUPLICATE_DOWN", "duplicate "+downDirective+" directive")
+				default:
+					flush()
+					down = n
+					direction = domain.DirectionDown
+				}
+				continue
 			}
+		}
+
+		var emit func(int, string)
+		if direction != "" {
+			offset, column := 0, 1
+			emit = func(start int, text string) {
+				if text == ";" && statement.atomicDepth == 0 {
+					flush()
+					return
+				}
+				column += utf8.RuneCountInString(line[offset:start])
+				offset = start
+				statement.add(Token{text, n, column})
+			}
+		}
+		if !state.scan(line, emit) {
+			continue
+		}
+		switch {
+		case down != 0:
+			downSQL = true
+		case up != 0:
+			upSQL = true
+		case !before:
+			add(n, "HG_BEFORE_UP", "SQL before "+upDirective)
+			before = true
 		}
 	}
 
-	if !upFound {
-		return Sections{}, fmt.Errorf(
-			"%w: missing %q directive",
-			ErrInvalidFormat,
-			upDirective,
-		)
+	flush()
+	if up == 0 {
+		add(1, "HG_MISSING_UP", "missing "+upDirective+" directive")
+	} else if !upSQL {
+		add(up, "HG_EMPTY_UP", "add SQL to the Up section")
 	}
-
-	if !downFound {
-		return Sections{}, fmt.Errorf(
-			"%w: missing %q directive",
-			ErrInvalidFormat,
-			downDirective,
-		)
+	if down == 0 {
+		add(len(lines), "HG_MISSING_DOWN", "missing "+downDirective+" directive")
+	} else if !downSQL {
+		add(down, "HG_EMPTY_DOWN", "add SQL to the Down section")
 	}
-
-	upSQL := strings.TrimSpace(upBuilder.String())
-	if upSQL == "" {
-		return Sections{}, fmt.Errorf(
-			"%w: empty Up section",
-			ErrInvalidFormat,
-		)
+	if !state.outside() {
+		add(len(lines), "HG_UNTERMINATED", "unterminated SQL quote or block comment")
 	}
-
-	downSQL := strings.TrimSpace(downBuilder.String())
-	if downSQL == "" {
-		return Sections{}, fmt.Errorf(
-			"%w: empty Down section",
-			ErrInvalidFormat,
-		)
+	if len(problems) != 0 {
+		return Sections{}, problems
 	}
 
 	return Sections{
-		Up:   upSQL,
-		Down: downSQL,
+		Up:   strings.TrimSpace(strings.Join(lines[up:down-1], "\n")),
+		Down: strings.TrimSpace(strings.Join(lines[down:], "\n")),
 	}, nil
 }

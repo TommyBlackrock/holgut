@@ -9,6 +9,23 @@ import (
 	"time"
 )
 
+func TestLoadSafetyExceptions(t *testing.T) {
+	for _, entry := range []string{
+		"file: '*.sql', direction: down, code: HG001_DROP_TABLE, reason: example",
+		"file: ../file.sql, direction: up, code: HG001_DROP_TABLE, reason: example",
+		"file: file.sql, direction: all, code: HG001_DROP_TABLE, reason: example",
+		"file: file.sql, direction: down, code: HG001_DROP_TABLE, reason: '  '",
+		"file: file.sql, direction: down, code: HG001_DROP_TABLE",
+		"file: file.sql, direction: up, code: HG010_TRANSACTION_CONTROL, reason: example",
+		"file: file.sql, direction: up, code: HG_UNKNOWN, reason: example",
+	} {
+		path := writeConfig(t, "safety_exceptions:\n  - {"+entry+"}\n")
+		if _, _, err := Load(LoadOptions{Args: []string{"--config", path}, LookupEnv: emptyEnv}); err == nil {
+			t.Errorf("accepted invalid exception: %q", entry)
+		}
+	}
+}
+
 func TestLoadDefaults(t *testing.T) {
 	cfg, rest, err := Load(LoadOptions{
 		Args:      []string{},

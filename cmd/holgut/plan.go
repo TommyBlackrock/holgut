@@ -1,0 +1,77 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/TommyBlackrock/holgut/internal/config"
+	"github.com/TommyBlackrock/holgut/pkg/holgut"
+)
+
+func (a app) runPlan(ctx context.Context, m migrator, format string, strict bool, exceptions []config.SafetyException) int {
+	plan, err := m.Plan(ctx)
+	if err != nil && !errors.Is(err, holgut.ErrTransactionControl) {
+		writef(a.stderr, "plan failed: %v\n", err)
+		return exitError
+	}
+
+	hasWarnings := plan.UntrackedSchema
+	for i := range plan.Pending {
+		step := &plan.Pending[i]
+		step.Findings = slices.DeleteFunc(step.Findings, func(f holgut.PlanFinding) bool {
+			return f.Severity == "warn" && acknowledged(exceptions, f.Path, f.Direction, f.Code)
+		})
+		for _, f := range step.Findings {
+			if f.Severity == "warn" {
+				hasWarnings = true
+			}
+		}
+	}
+	if writeErr := writePlan(a.stdout, format, plan); writeErr != nil {
+		writef(a.stderr, "write plan: %v\n", writeErr)
+		return exitError
+	}
+	if err != nil || strict && hasWarnings {
+		return exitError
+	}
+	return exitSuccess
+}
+
+func writePlan(w io.Writer, format string, plan holgut.Plan) error {
+	if format == "json" {
+		return json.NewEncoder(w).Encode(plan)
+	}
+
+	// bufio retains the first write error and returns it from Flush.
+	out := bufio.NewWriter(w)
+	writef(out, "database: %s, schema: %s, search_path: %s\n",
+		plan.Database, plan.Schema, strings.Join(plan.SearchPath, ", "))
+	if !plan.HasHistory {
+		writeln(out, "migration history: absent")
+	}
+	if plan.UntrackedSchema {
+		writeln(out, "warn: target schema contains objects but no migration history; no baseline assumed")
+	}
+	writef(out, "current: %s, target: %s, pending: %d\n",
+		versionLabel(plan.CurrentVersion), versionLabel(plan.TargetVersion), len(plan.Pending))
+	for _, step := range plan.Pending {
+		writef(out, "up %s %s (%s) %s\n", step.Version, step.Name, step.Type, step.Checksum)
+		for _, f := range step.Findings {
+			writef(out, "  %s:%d:%d: %s %s [%s]: %s\n",
+				f.Path, f.Line, f.Column, f.Severity, f.Code, f.Direction, f.Message)
+		}
+	}
+	return out.Flush()
+}
+
+func versionLabel(version string) string {
+	if version == "" {
+		return "none"
+	}
+	return version
+}

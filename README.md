@@ -17,7 +17,7 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `up`, `down`, `redo`, `status`, `dbversion`, and `create` commands.
+- `create`, `validate`, `plan`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Migration checksums.
 - UTF-8 validation for SQL migration files, enabled by default.
@@ -98,11 +98,18 @@ CREATE TABLE users (
 DROP TABLE users;
 ```
 
-Apply migrations:
+Check the completed file without connecting to a database:
+
+```bash
+go run ./cmd/holgut validate --dir ./migrations
+```
+
+Preview the pending migrations, then apply them:
 
 ```bash
 export DB_DSN='postgres://user:password@localhost:5432/app?sslmode=disable'
 
+go run ./cmd/holgut plan --dsn "$DB_DSN" --dir ./migrations
 go run ./cmd/holgut up --dsn "$DB_DSN" --dir ./migrations
 ```
 
@@ -167,6 +174,134 @@ go run ./cmd/holgut up --dsn "$DB_DSN" --dir ./migrations --validate-utf8=false
 
 NUL bytes are always rejected.
 
+## Offline Validation
+
+```bash
+holgut validate --dir ./migrations
+holgut validate --dir ./migrations --format json --strict
+```
+
+`validate` reads the same top-level `.sql` files as `up`. It never connects to a
+database, executes SQL, or writes migration files. No DSN is required. It checks
+the 14-digit filename prefix, duplicate versions, UTF-8 (unless disabled), NUL
+bytes, and the presence, order, and contents of the two sections.
+
+`create` produces a draft. Fill in both sections before validation or execution.
+Comments and empty statements alone do not count as SQL. Comments before `Up`
+are allowed, but SQL is not. A directive must occupy its own line outside
+quoted strings, quoted identifiers, dollar-quoted bodies, and block comments.
+
+Text (default) and JSON list findings in path, line, column, and code order.
+Line and column numbers start at 1. JSON writes one report to stdout, including
+when validation fails. For example, an empty directory produces:
+
+```json
+{
+  "files": 0,
+  "errors": 0,
+  "warnings": 1,
+  "findings": [
+    {
+      "path": "./migrations",
+      "line": 1,
+      "column": 1,
+      "code": "HG_NO_FILES",
+      "severity": "warn",
+      "message": "no .sql migration files found"
+    }
+  ]
+}
+```
+
+Use the built binary in CI to preserve exit codes. Warnings alone return
+`0` unless `--strict` is set. Validation errors, unreadable directories, and
+strict-mode warnings return `1`. Invalid arguments or configuration return
+`2` with a diagnostic on stderr. Strict mode does not change the report.
+
+## Migration Plans
+
+`plan` and `up --dry-run` are equivalent. Unlike offline `validate`, they need a
+DSN to compare local migrations with the applied history in PostgreSQL.
+
+```bash
+holgut plan --config ./holgut.yaml
+holgut up --dry-run --config ./holgut.yaml --format json --strict
+```
+
+The report identifies the database, schema and effective search path, then
+lists the current version, target version and pending migrations in order.
+Each step includes its checksum and the safety findings for its **Up** section
+only. The report does not include SQL bodies, connection strings or Go callbacks.
+An up-to-date database returns an empty `pending` array.
+
+The preview uses one read-only, repeatable-read transaction. It does not take
+the migration advisory lock, create the history table, run SQL migrations or
+invoke Go callbacks. The role needs schema access and, when the history table
+exists, permission to read it. A missing table is different from an unreadable
+one: a read error stops the plan. A schema with existing relations but no
+history sets `untracked_schema` to `true` and produces a warning. Holgut does
+not infer a baseline or mark any version as applied.
+
+Changed checksums, missing applied versions and out-of-order migrations stop
+planning. A forbidden transaction control statement returns the plan with
+its findings and exit code `1`. With `--strict`, unsuppressed warnings also
+return `1`. The same YAML safety exceptions apply as in `validate`. For safety,
+`up --dry-run=false` and preview flags on a regular `up` are usage errors.
+
+For SQL or compiled Go migrations, call `plan, err := migrator.Plan(ctx)`.
+Check the error before using the result. A plan is a snapshot, not a rehearsal:
+it cannot prove SQL validity, write permissions or execution time. A later
+`up` rebuilds the plan against the current history under the advisory lock.
+
+## SQL Safety Rules
+
+`validate` checks both directions. Each SQL finding includes the file, line,
+column, rule code, severity and direction (`up` or `down`). For example:
+
+```text
+migrations/20260701153000_init_schema.sql:8:1: warn HG001_DROP_TABLE [down]: DROP TABLE removes the table and its data; verify the recovery plan
+```
+
+| Code | What triggers it |
+| --- | --- |
+| `HG001_DROP_TABLE` | Dropping a table |
+| `HG002_ALTER_TYPE` | Changing a column type, which may rewrite the table |
+| `HG003_DROP_COLUMN` | Removing a column |
+| `HG004_TRUNCATE` | Truncating a table |
+| `HG005_UPDATE_WITHOUT_WHERE` | An update without an outer `WHERE` |
+| `HG006_DELETE_WITHOUT_WHERE` | A delete without an outer `WHERE` |
+| `HG007_CREATE_INDEX` | Creating an index without `CONCURRENTLY` |
+| `HG008_NOT_NULL` | Adding a non-null column or setting `NOT NULL` |
+| `HG009_EXCLUSIVE_LOCK` | An explicit `LOCK` using the default or `ACCESS EXCLUSIVE` mode |
+| `HG010_TRANSACTION_CONTROL` | Taking over Holgut's transaction (error) |
+
+**Warnings** are advisory. Use `validate --strict` in CI to fail on them.
+To acknowledge an intentional warning, specify the exact file name, direction,
+warning code and a non-empty reason in the YAML config. This applies to every
+occurrence of that rule in the selected section.
+
+```yaml
+safety_exceptions:
+  - file: 20260701153000_init_schema.sql
+    direction: down
+    code: HG001_DROP_TABLE
+    reason: "Rollback removes the users table created by this migration."
+```
+
+**Transaction control** cannot be suppressed. Holgut rejects top-level
+`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` and
+`PREPARE TRANSACTION`. Savepoints and `ROLLBACK TO` are allowed.
+`up` checks all pending Up sections before executing the first migration.
+`down` checks the selected Down section. `redo` checks both before rolling back.
+A blocked plan does not mark a version as failed. The Go API returns an error
+matching `errors.Is(err, holgut.ErrTransactionControl)`.
+
+These are static checks, not a PostgreSQL syntax checker or a sandbox. They
+do not inspect dynamic SQL or quoted function bodies, determine whether a
+`WHERE` is selective, predict lock duration, or compare files with database
+history. Holgut never rewrites SQL. A concurrent index build still requires
+execution outside the migration transaction, which Holgut does not yet support.
+
 ## Go Migrations
 
 Go migrations are supported through the public Go API.
@@ -227,6 +362,8 @@ CREATE TABLE users (
 ```
 
 Go migrations run inside the same transaction and version-table flow as SQL migrations.
+Callbacks must not commit, roll back, or issue transaction-control SQL. Return
+an error to request rollback. Offline validation does not inspect Go code.
 
 ## Configuration
 
@@ -266,7 +403,9 @@ Environment variables in string fields are expanded with `$VAR` syntax.
 
 ```text
 holgut create [flags] <name>
-holgut up [flags]
+holgut validate [flags] [--format text|json] [--strict]
+holgut plan [flags] [--format text|json] [--strict]
+holgut up [flags] [--dry-run [--format text|json] [--strict]]
 holgut down [flags]
 holgut redo [flags]
 holgut status [flags]
@@ -288,7 +427,7 @@ Exit codes:
 
 ```text
 0   success
-1   execution error
+1   execution, validation or planning error, or a warning in strict mode
 2   usage or configuration error
 ```
 
@@ -394,8 +533,9 @@ internal/config             CLI configuration loader
 internal/domain             Core domain types
 internal/engine             Migration planning and execution engine
 internal/generator          Migration file generator
-internal/source             SQL and Go migration sources
+internal/source             SQL and Go migration sources, offline SQL validation
 internal/sqlparser          SQL migration section parser
+internal/sqlsafety          SQL risk warnings and transaction boundary checks
 pkg/holgut                  Public Go API
 test/integration            PostgreSQL integration tests
 ```

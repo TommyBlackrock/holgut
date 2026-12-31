@@ -46,6 +46,26 @@ func TestEngineLockErrors(t *testing.T) {
 	}
 }
 
+func TestRedoPreflightsUpBeforeRollingBack(t *testing.T) {
+	recorder := &callRecorder{}
+	blocked := errors.New("unsafe up")
+	migration := newMigration("20261231000001", "existing", "sum")
+	migration.UpBlocked = blocked
+	src := &fakeSource{recorder: recorder, migrations: []domain.Migration{migration}}
+	store := &fakeStore{recorder: recorder, applied: []domain.VersionRecord{
+		newAppliedRecord(migration.Version, migration.Name, migration.Checksum),
+	}}
+	e := New(src, store, &fakeLocker{recorder: recorder, store: store})
+	report, err := e.Redo(t.Context())
+	if !errors.Is(err, blocked) || len(report.RolledBack) != 0 {
+		t.Fatalf("Redo() = %+v, %v", report, err)
+	}
+	want := []string{"source.all", "lock.acquire", "store.ensure_version_table", "store.applied_versions", "lock.release"}
+	if !slices.Equal(recorder.calls, want) {
+		t.Fatalf("unexpected side effects: %v", recorder.calls)
+	}
+}
+
 func TestEngineUpAppliesPendingMigrations(t *testing.T) {
 	recorder := &callRecorder{}
 
@@ -601,6 +621,7 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
+	history   History
 	recorder  *callRecorder
 	applied   []domain.VersionRecord
 	all       []domain.VersionRecord
@@ -634,6 +655,11 @@ func statusSummaries(rows []domain.StatusRow) []statusSummary {
 	}
 
 	return summaries
+}
+
+func (s *fakeStore) ReadHistory(context.Context) (History, error) {
+	s.recorder.add("store.read_history")
+	return s.history, s.appliedErr
 }
 
 func (s *fakeStore) EnsureVersionTable(ctx context.Context) error {

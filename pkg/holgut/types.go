@@ -13,6 +13,8 @@ const (
 	MigrationTypeGo  MigrationType = "go"
 )
 
+// MigrationFunc must leave transaction control to Holgut. Never call Commit
+// or Rollback, or issue transaction-control SQL inside a migration callback.
 type MigrationFunc func(ctx context.Context, tx *sql.Tx) error
 
 type GoMigration struct {
