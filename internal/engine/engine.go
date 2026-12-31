@@ -79,19 +79,10 @@ func (e *Engine) runLocked(
 }
 
 func up(ctx context.Context, store Store, migrations []domain.Migration, applied []domain.VersionRecord) (Report, error) {
-	var report Report
-	pending, err := planUp(migrations, applied)
+	pending, err := checkedPlanUp(migrations, applied)
+	report := Report{Planned: pending}
 	if err != nil {
-		return report, fmt.Errorf("plan migrations: %w", err)
-	}
-
-	report.Planned = pending
-
-	// Preflight the entire plan before committing the first version.
-	for _, migration := range pending {
-		if migration.UpBlocked != nil {
-			return report, migration.UpBlocked
-		}
+		return report, err
 	}
 
 	for _, migration := range pending {

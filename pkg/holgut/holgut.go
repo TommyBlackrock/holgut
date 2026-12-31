@@ -27,6 +27,10 @@ var (
 	ErrAdvisoryLockTimeout = postgres.ErrAdvisoryLockTimeout
 	// ErrTransactionControl identifies SQL that would override Holgut's transaction.
 	ErrTransactionControl = sqlsafety.ErrTransactionControl
+	// Plan and Up apply the same migration history checks.
+	ErrChangedMigration    = engine.ErrChangedMigration
+	ErrOrphanedMigration   = engine.ErrOrphanedMigration
+	ErrOutOfOrderMigration = engine.ErrOutOfOrderMigration
 )
 
 type Options struct {

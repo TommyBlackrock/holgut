@@ -48,15 +48,15 @@ CREATE INDEX IF NOT EXISTS holgut_schema_migrations_status_version_idx
 	return nil
 }
 
-func (s *Store) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {
-	const query = `
+const appliedVersionsSQL = `
 SELECT version, name, status, checksum, applied_at, updated_at, duration_ms, error_message
-FROM holgut_schema_migrations
+FROM %s
 WHERE status = 'applied'
 ORDER BY version;
 `
 
-	records, err := s.queryVersionRecords(ctx, query)
+func (s *Store) AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error) {
+	records, err := queryVersionRecords(ctx, s.db, fmt.Sprintf(appliedVersionsSQL, "holgut_schema_migrations"))
 	if err != nil {
 		return nil, fmt.Errorf("query applied versions: %w", err)
 	}
@@ -71,7 +71,7 @@ FROM holgut_schema_migrations
 ORDER BY version;
 `
 
-	records, err := s.queryVersionRecords(ctx, query)
+	records, err := queryVersionRecords(ctx, s.db, query)
 	if err != nil {
 		return nil, fmt.Errorf("query all versions: %w", err)
 	}
@@ -94,8 +94,12 @@ WHERE status = 'applied';
 	return version, nil
 }
 
-func (s *Store) queryVersionRecords(ctx context.Context, query string) (records []domain.VersionRecord, err error) {
-	rows, err := s.db.QueryContext(ctx, query)
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func queryVersionRecords(ctx context.Context, db queryer, query string) (records []domain.VersionRecord, err error) {
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

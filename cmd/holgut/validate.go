@@ -61,11 +61,9 @@ func (a app) runValidate(ctx context.Context, args []string) int {
 			if f.Severity != "warn" {
 				return false
 			}
-			for _, ex := range cfg.SafetyExceptions {
-				if ex.Code == f.Code && ex.Direction == f.Direction && ex.File == filepath.Base(f.Path) {
-					report.Warnings--
-					return true
-				}
+			if acknowledged(cfg.SafetyExceptions, f.Path, string(f.Direction), f.Code) {
+				report.Warnings--
+				return true
 			}
 			return false
 		})
@@ -78,6 +76,15 @@ func (a app) runValidate(ctx context.Context, args []string) int {
 		return exitError
 	}
 	return exitSuccess
+}
+
+func acknowledged(exceptions []config.SafetyException, path, direction, code string) bool {
+	for _, ex := range exceptions {
+		if ex.Code == code && string(ex.Direction) == direction && ex.File == filepath.Base(path) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeValidation(w io.Writer, format string, report source.ValidationReport) error {

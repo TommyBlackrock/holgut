@@ -621,6 +621,7 @@ func (s *fakeSource) All(ctx context.Context) ([]domain.Migration, error) {
 }
 
 type fakeStore struct {
+	history   History
 	recorder  *callRecorder
 	applied   []domain.VersionRecord
 	all       []domain.VersionRecord
@@ -654,6 +655,11 @@ func statusSummaries(rows []domain.StatusRow) []statusSummary {
 	}
 
 	return summaries
+}
+
+func (s *fakeStore) ReadHistory(context.Context) (History, error) {
+	s.recorder.add("store.read_history")
+	return s.history, s.appliedErr
 }
 
 func (s *fakeStore) EnsureVersionTable(ctx context.Context) error {

@@ -43,7 +43,14 @@ func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
 	migrations := make([]domain.Migration, 0)
 	err := s.walk(ctx, func(file sqlFile) error {
 		var upBlocked, downBlocked error
+		var findings []domain.SafetyFinding
 		for _, f := range file.problems {
+			if f.Direction == domain.DirectionUp {
+				findings = append(findings, domain.SafetyFinding{
+					Path: f.Path, Line: f.Line, Column: f.Column,
+					Code: f.Code, Severity: f.Severity, Message: f.Message,
+				})
+			}
 			if f.Severity != "error" {
 				continue
 			}
@@ -69,6 +76,7 @@ func (s *SQLSource) All(ctx context.Context) ([]domain.Migration, error) {
 			UpSQL:       file.sections.Up,
 			DownSQL:     file.sections.Down,
 			UpBlocked:   upBlocked,
+			UpFindings:  findings,
 			DownBlocked: downBlocked,
 		})
 		return nil

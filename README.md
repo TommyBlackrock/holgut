@@ -17,7 +17,7 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `create`, `validate`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
+- `create`, `validate`, `plan`, `up`, `down`, `redo`, `status`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Migration checksums.
 - UTF-8 validation for SQL migration files, enabled by default.
@@ -104,11 +104,12 @@ Check the completed file without connecting to a database:
 go run ./cmd/holgut validate --dir ./migrations
 ```
 
-Apply migrations:
+Preview the pending migrations, then apply them:
 
 ```bash
 export DB_DSN='postgres://user:password@localhost:5432/app?sslmode=disable'
 
+go run ./cmd/holgut plan --dsn "$DB_DSN" --dir ./migrations
 go run ./cmd/holgut up --dsn "$DB_DSN" --dir ./migrations
 ```
 
@@ -216,6 +217,41 @@ Use the built binary in CI to preserve exit codes. Warnings alone return
 `0` unless `--strict` is set. Validation errors, unreadable directories, and
 strict-mode warnings return `1`. Invalid arguments or configuration return
 `2` with a diagnostic on stderr. Strict mode does not change the report.
+
+## Migration Plans
+
+`plan` and `up --dry-run` are equivalent. Unlike offline `validate`, they need a
+DSN to compare local migrations with the applied history in PostgreSQL.
+
+```bash
+holgut plan --config ./holgut.yaml
+holgut up --dry-run --config ./holgut.yaml --format json --strict
+```
+
+The report identifies the database, schema and effective search path, then
+lists the current version, target version and pending migrations in order.
+Each step includes its checksum and the safety findings for its **Up** section
+only. The report does not include SQL bodies, connection strings or Go callbacks.
+An up-to-date database returns an empty `pending` array.
+
+The preview uses one read-only, repeatable-read transaction. It does not take
+the migration advisory lock, create the history table, run SQL migrations or
+invoke Go callbacks. The role needs schema access and, when the history table
+exists, permission to read it. A missing table is different from an unreadable
+one: a read error stops the plan. A schema with existing relations but no
+history sets `untracked_schema` to `true` and produces a warning. Holgut does
+not infer a baseline or mark any version as applied.
+
+Changed checksums, missing applied versions and out-of-order migrations stop
+planning. A forbidden transaction control statement returns the plan with
+its findings and exit code `1`. With `--strict`, unsuppressed warnings also
+return `1`. The same YAML safety exceptions apply as in `validate`. For safety,
+`up --dry-run=false` and preview flags on a regular `up` are usage errors.
+
+For SQL or compiled Go migrations, call `plan, err := migrator.Plan(ctx)`.
+Check the error before using the result. A plan is a snapshot, not a rehearsal:
+it cannot prove SQL validity, write permissions or execution time. A later
+`up` rebuilds the plan against the current history under the advisory lock.
 
 ## SQL Safety Rules
 
@@ -368,7 +404,8 @@ Environment variables in string fields are expanded with `$VAR` syntax.
 ```text
 holgut create [flags] <name>
 holgut validate [flags] [--format text|json] [--strict]
-holgut up [flags]
+holgut plan [flags] [--format text|json] [--strict]
+holgut up [flags] [--dry-run [--format text|json] [--strict]]
 holgut down [flags]
 holgut redo [flags]
 holgut status [flags]
@@ -390,7 +427,7 @@ Exit codes:
 
 ```text
 0   success
-1   execution or validation error, or a warning with validate --strict
+1   execution, validation or planning error, or a warning in strict mode
 2   usage or configuration error
 ```
 

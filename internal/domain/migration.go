@@ -30,6 +30,14 @@ type Migration struct {
 	DownSQL  string
 	// Safety checks apply only to planned directions, not to status or unrelated versions.
 	UpBlocked, DownBlocked error
+	UpFindings             []SafetyFinding
 	UpFunc                 MigrationFunc
 	DownFunc               MigrationFunc
+}
+
+// SafetyFinding carries diagnostics without retaining the source SQL.
+type SafetyFinding struct {
+	Path                    string
+	Line, Column            int
+	Code, Severity, Message string
 }

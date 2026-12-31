@@ -12,6 +12,8 @@ type Source interface {
 }
 
 type Store interface {
+	// ReadHistory must not bootstrap the history table or acquire migration locks.
+	ReadHistory(ctx context.Context) (History, error)
 	EnsureVersionTable(ctx context.Context) error
 	AppliedVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	AllVersions(ctx context.Context) ([]domain.VersionRecord, error)

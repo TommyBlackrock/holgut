@@ -243,20 +243,29 @@ func newTestApp(stdout *bytes.Buffer, stderr *bytes.Buffer) app {
 }
 
 type fakeMigrator struct {
-	upReport     holgut.Report
-	downReport   holgut.Report
-	redoReport   holgut.Report
-	statusRows   []holgut.StatusRow
-	dbVersion    string
-	closeErr     error
-	upErr        error
-	downErr      error
-	redoErr      error
-	statusErr    error
-	dbVersionErr error
+	plan                           holgut.Plan
+	planErr                        error
+	planCalls, upCalls, closeCalls int
+	upReport                       holgut.Report
+	downReport                     holgut.Report
+	redoReport                     holgut.Report
+	statusRows                     []holgut.StatusRow
+	dbVersion                      string
+	closeErr                       error
+	upErr                          error
+	downErr                        error
+	redoErr                        error
+	statusErr                      error
+	dbVersionErr                   error
+}
+
+func (m *fakeMigrator) Plan(context.Context) (holgut.Plan, error) {
+	m.planCalls++
+	return m.plan, m.planErr
 }
 
 func (m *fakeMigrator) Up(context.Context) (holgut.Report, error) {
+	m.upCalls++
 	return m.upReport, m.upErr
 }
 
@@ -277,5 +286,6 @@ func (m *fakeMigrator) DBVersion(context.Context) (string, error) {
 }
 
 func (m *fakeMigrator) Close() error {
+	m.closeCalls++
 	return m.closeErr
 }
