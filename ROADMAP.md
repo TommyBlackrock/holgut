@@ -1404,6 +1404,7 @@ SQL-мигратора: они **измеряют, проверяют и бло�
 | 11 | `feat/migration-timeouts` | A8: локальные `statement_timeout` и `lock_timeout` для транзакционных SQL/Go-миграций |
 | 12 | `feat/status-strict` | A9: `status --strict` и `holgut.CheckStatus` для проверки истории в CI без записи в БД |
 | 13 | `fix/create-version-collision` | A10: резервирование UTC-версии при конкурентном `holgut create` в одном каталоге |
+| 14 | `test/migration-history-benchmarks` | A11: `make bench` для 100, 1 000 и 5 000 версий, контроль числа чтений при планировании |
 
 Пункты 1–3 составляют A0. Остальные строки задают порядок ближайших реализаций, а не
 обещание включить их все в v0.2.0. При расхождении с исходными фазами ниже приоритет
@@ -1494,10 +1495,16 @@ Holgut, не утверждения о текущих версиях други�
   [PostgreSQL: simple query](https://www.postgresql.org/docs/current/protocol-flow.html),
   [golang-migrate #1457](https://github.com/golang-migrate/migrate/issues/1457),
   [Atlas #3851](https://github.com/ariga/atlas/issues/3851).
-- **Масштаб истории.** Go benchmarks на 100, 1 000 и 5 000 файлов для загрузки, проверки
-  и планировщика отдельно. Измерять время и аллокации (`-benchmem`), исключить подготовку
-  fixtures из таймера. Не перечитывать каталог для каждого файла и не запрашивать
-  историю по одной версии. [Flyway #4278](https://github.com/flyway/flyway/issues/4278).
+- **A11. Масштаб истории.** `make bench`: 100, 1 000 и 5 000 версий, 15 сценариев.
+  Для `SQLSource.All` и `SQLSource.Validate` читать одинаковые SQL-файлы из временного
+  каталога. Для `Engine.Plan` использовать готовые данные в памяти с 0%, 90% и 100%
+  применённых версий. Измерять `ns/op`, `B/op`, `allocs/op` на всю историю, исключая
+  подготовку и удаление тестовых данных. Протокол повторных замеров см. в README,
+  раздел Migration History Benchmarks. Не задавать пороги времени для разных машин CI.
+  В тестах проверять однократную загрузку источника и истории на план, ошибку checksum
+  в конце применённой части, полную диагностику повреждённых файлов и неизменное число
+  запросов PostgreSQL при росте истории с 1 до 100 версий.
+  [Flyway #4278](https://github.com/flyway/flyway/issues/4278).
 - **План и preflight.** Offline не проверяет историю. Online `plan` и `up --dry-run`
   работают без DDL, DML и создания таблицы истории, в том числе на пустой БД с read-only
   ролью. Проверять `current_database()`, `current_schema()`, эффективный `search_path`,

@@ -211,7 +211,7 @@ SELECT 2;`)
 	}
 }
 
-func writeFile(t *testing.T, dir string, name string, content string) {
+func writeFile(t testing.TB, dir string, name string, content string) {
 	t.Helper()
 
 	path := filepath.Join(dir, name)

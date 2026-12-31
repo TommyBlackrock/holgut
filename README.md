@@ -938,6 +938,31 @@ Build the Docker image:
 make docker-build
 ```
 
+### Migration History Benchmarks
+
+Run `make bench` without PostgreSQL. Each operation processes an entire history
+of 100, 1,000 or 5,000 versions. The two packages run sequentially. Fixture
+generation, temporary directory cleanup and database access are not timed.
+
+- `BenchmarkSQLHistory/files=N/All` reads short SQL files, parses both sections,
+  checks safety rules and computes checksums. Each file inserts one item in
+  Up and deletes it by ID in Down.
+- `BenchmarkSQLHistory/files=N/Validate` scans the same directory and checks the
+  validation report. It does not retain migration bodies or compute checksums.
+- `BenchmarkPlanHistory` calls `Engine.Plan` with sorted, in-memory migrations
+  and 0%, 90% or 100% already applied. It measures planning, not CLI latency.
+
+For comparisons, use the same Go version, hardware and filesystem, record
+the commit and keep the raw output from each run:
+
+```bash
+go test -run '^$' -bench 'History$' -benchmem -p 1 -count 5 ./internal/source ./internal/engine
+```
+
+Compare `ns/op`, `B/op` (bytes allocated, not peak memory) and `allocs/op`.
+File reads can benefit from the OS cache. The PostgreSQL integration suite
+checks query counts separately with one and 100 applied versions.
+
 ## Project Layout
 
 ```text
