@@ -70,11 +70,17 @@ make test-integration
 ```
 
 The integration suite checks concurrent runners, rollback on history write failures,
-recovery after session loss, and UTC timestamps across time zones. To run it against
+recovery after session loss, lost commit acknowledgements, and UTC timestamps across
+time zones. To run it against
 an existing instance, set `HOLGUT_TEST_POSTGRES_DSN` to a dedicated test database and run
 `TZ=America/New_York go test -race -count=1 -v ./test/integration`. Tests create and
 drop isolated schemas. The disconnect test terminates its own PostgreSQL session.
 Without a test DSN these tests are skipped.
+
+Run `make rehearse-recovery` to reproduce a disconnect before COMMIT and a
+lost COMMIT reply on disposable PostgreSQL. See the
+[PostgreSQL recovery runbook](docs/postgres-recovery.md) for how to reconcile
+an interrupted run before retrying.
 
 For a prebuilt CLI, see [GitHub Releases](https://github.com/TommyBlackrock/holgut/releases)
 and the [release verification guide](docs/releasing.md). Use `holgut version`
