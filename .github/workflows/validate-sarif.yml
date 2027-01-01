@@ -1,0 +1,74 @@
+name: Holgut SQL validation
+
+on:
+  workflow_call:
+    inputs:
+      holgut-version:
+        description: Exact Holgut release tag, such as v0.4.0
+        type: string
+        required: true
+      migrations-dir:
+        type: string
+        default: ./migrations
+      config:
+        description: Optional YAML file for offline validation
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Holgut
+        env:
+          HOLGUT_VERSION: ${{ inputs.holgut-version }}
+        run: |
+          if [[ ! $HOLGUT_VERSION =~ ^v[01]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "An exact stable Holgut release tag is required" >&2
+            exit 2
+          fi
+          archive="holgut_${HOLGUT_VERSION}_linux_amd64"
+          cd "$(mktemp -d "$RUNNER_TEMP/holgut-release.XXXXXXXX")"
+          url="https://github.com/TommyBlackrock/holgut/releases/download/$HOLGUT_VERSION"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$archive.tar.gz" "$url/$archive.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o SHA256SUMS "$url/SHA256SUMS"
+          awk -v asset="$archive.tar.gz" '$2 == "./" asset { print; found++ } END { if (found != 1) exit 1 }' \
+            SHA256SUMS > holgut-asset.sha256
+          sha256sum -c holgut-asset.sha256
+          tar -xzf "$archive.tar.gz" "$archive/holgut"
+          test "$("./$archive/holgut" version)" = "$HOLGUT_VERSION"
+          install -m 0755 "$archive/holgut" "$RUNNER_TEMP/holgut"
+
+      - name: Validate SQL and produce SARIF
+        id: validate
+        env:
+          MIGRATIONS_DIR: ${{ inputs.migrations-dir }}
+          CONFIG: ${{ inputs.config }}
+        run: |
+          args=(--dir "$MIGRATIONS_DIR" --strict --format sarif)
+          if [[ -n $CONFIG ]]; then
+            args+=(--config "$CONFIG")
+          fi
+          report="$RUNNER_TEMP/holgut.sarif"
+          status=0
+          "$RUNNER_TEMP/holgut" validate "${args[@]}" > "$report" || status=$?
+          if [[ -s $report ]]; then
+            echo 'report_present=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Keep SARIF, including after a failed validation
+        if: ${{ !cancelled() && steps.validate.outputs.report_present == 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: holgut-sarif
+          path: ${{ runner.temp }}/holgut.sarif
+          if-no-files-found: error

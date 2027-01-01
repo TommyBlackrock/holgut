@@ -6,9 +6,9 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
-	"runtime/debug"
 	"time"
 
+	"github.com/TommyBlackrock/holgut/internal/buildinfo"
 	"github.com/TommyBlackrock/holgut/internal/telemetry"
 )
 
@@ -89,23 +89,10 @@ func (m Metadata) Resolve() (Metadata, error) {
 	if err := m.Validate(); err != nil {
 		return Metadata{}, err
 	}
-	m.HolgutVersion = "devel"
-	if info, ok := debug.ReadBuildInfo(); ok {
-		if info.Main.Path == "github.com/TommyBlackrock/holgut" {
-			if info.Main.Version != "" && info.Main.Version != "(devel)" {
-				m.HolgutVersion = info.Main.Version
-			}
-			for _, setting := range info.Settings {
-				if setting.Key == "vcs.revision" && m.GitSHA == "" && revision.MatchString(setting.Value) {
-					m.GitSHA = setting.Value
-				}
-			}
-		}
-		for _, dep := range info.Deps {
-			if dep.Path == "github.com/TommyBlackrock/holgut" && dep.Replace == nil {
-				m.HolgutVersion = dep.Version
-			}
-		}
+	version, commit := buildinfo.Holgut()
+	m.HolgutVersion = version
+	if m.GitSHA == "" && revision.MatchString(commit) {
+		m.GitSHA = commit
 	}
 	return m, nil
 }
