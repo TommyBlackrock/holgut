@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	largeBatchRows     = 100_003
-	largeBatchKeyBase  = 50_001
-	largeBatchKeyStep  = 7
-	largeBatchHighKey  = (largeBatchRows - largeBatchKeyBase) * largeBatchKeyStep
-	largeBatchLaterKey = largeBatchHighKey + largeBatchKeyStep
+	largeBatchRows             = 100_003
+	largeBatchKeyBase          = 50_001
+	largeBatchKeyStep          = 7
+	largeBatchHighKey          = (largeBatchRows - largeBatchKeyBase) * largeBatchKeyStep
+	largeBatchLaterKey         = largeBatchHighKey + largeBatchKeyStep
+	largeBatchDependentVersion = "20261231120001"
 )
 
 func TestPostgresBatchResumeLargeDataset(t *testing.T) {
@@ -29,6 +30,12 @@ func TestPostgresBatchResumeLargeDataset(t *testing.T) {
 
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, batchVersion+"_backfill.sql"), []byte(batchFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const dependency = "-- +holgut RequiresBatch " + batchVersion + "\n" +
+		"-- +holgut Up\nALTER TABLE items DROP COLUMN old;\n" +
+		"-- +holgut Down\nALTER TABLE items ADD COLUMN old text;\n"
+	if err := os.WriteFile(filepath.Join(dir, largeBatchDependentVersion+"_cleanup.sql"), []byte(dependency), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	batchSQL(t, db, "CREATE TABLE items (id bigint PRIMARY KEY, n int NOT NULL DEFAULT 0, old text)")
@@ -70,29 +77,46 @@ func TestPostgresBatchResumeLargeDataset(t *testing.T) {
 		t.Fatalf("version published before completion: %q, %v", version, err)
 	}
 	assertLargeBatchRows(t, parent, db, pausedKey, false)
+	if blocked, err := resumed.Up(parent); !errors.Is(err, holgut.ErrBatchPaused) || len(blocked.Applied) != 0 {
+		t.Fatalf("up while batch is paused: %+v %v", blocked, err)
+	}
+	assertDependentBatchNotStarted(t, parent, db, resumed)
 
 	// A new key beyond the saved high-water mark belongs to the application,
 	// not to this resumed backfill.
 	if _, err := db.ExecContext(parent, "INSERT INTO items(id) VALUES ($1)", largeBatchLaterKey); err != nil {
 		t.Fatal(err)
 	}
-	done, err := resumed.Resume(parent, batchVersion)
-	if err != nil {
-		t.Fatalf("resume: %+v %v", done, err)
-	}
+	done := resumeLargeBatchWithLock(t, parent, db, dsn, dir, resumeSize, pausedKey+largeBatchKeyStep, totalBatches-interruptAt)
 	assertVersions(t, "completed resume", done.Applied, []string{batchVersion})
 	checkpoint = assertLargeBatchCheckpoint(t, parent, resumed, holgut.BatchCompleted, largeBatchHighKey, largeBatchRows, totalBatches)
 	if done.RunID == "" || done.RunID == stopped.RunID || checkpoint.RunID != done.RunID || checkpoint.ErrorCode != "" {
 		t.Fatalf("unexpected resumed attempt: report=%+v checkpoint=%+v", done, checkpoint)
 	}
-	assertMigrationState(parent, t, resumed, batchVersion, holgut.StatusApplied, batchVersion)
+	if version, err := resumed.DBVersion(parent); err != nil || version != batchVersion {
+		t.Fatalf("version after resume: %q, %v", version, err)
+	}
+	assertLargeBatchRows(t, parent, db, largeBatchHighKey, true)
+	assertDependentBatchNotStarted(t, parent, db, resumed)
+	cleanup, err := resumed.Up(parent)
+	if err != nil {
+		t.Fatalf("apply dependent migration: %+v %v", cleanup, err)
+	}
+	assertVersions(t, "dependent up", cleanup.Applied, []string{largeBatchDependentVersion})
+	if _, err := db.ExecContext(parent, "SELECT old FROM items LIMIT 0"); err == nil {
+		t.Fatal("dependent migration did not drop the old column")
+	} else {
+		assertSQLState(t, err, "42703")
+	}
+	assertDependentBatchAuditOrder(t, db, done.RunID, cleanup.RunID)
 	assertLargeBatchRows(t, parent, db, largeBatchHighKey, true)
 }
 
 func assertLargeBatchCheckpoint(t *testing.T, ctx context.Context, m *holgut.Migrator, state string, key, processed, batches int64) *holgut.BatchProgress {
 	t.Helper()
 	rows, err := m.StatusVerbose(ctx)
-	if err != nil || len(rows) != 1 || rows[0].Version != batchVersion || rows[0].Batch == nil {
+	if err != nil || len(rows) != 2 || rows[0].Version != batchVersion || rows[0].Batch == nil ||
+		rows[1].Version != largeBatchDependentVersion || rows[1].Status != holgut.StatusPending {
 		t.Fatalf("read checkpoint: %+v, %v", rows, err)
 	}
 	p := rows[0].Batch
@@ -101,6 +125,38 @@ func assertLargeBatchCheckpoint(t *testing.T, ctx context.Context, m *holgut.Mig
 		t.Fatalf("checkpoint = %+v, want state=%s cursor=%d processed=%d batches=%d", p, state, key, processed, batches)
 	}
 	return p
+}
+
+func assertDependentBatchNotStarted(t *testing.T, ctx context.Context, db *sql.DB, m *holgut.Migrator) {
+	t.Helper()
+	rows, err := m.StatusVerbose(ctx)
+	if err != nil || len(rows) != 2 || rows[1].Version != largeBatchDependentVersion ||
+		rows[1].Status != holgut.StatusPending || rows[1].LatestEvent != nil {
+		t.Fatalf("dependent step must be pending without an audit event: %+v %v", rows, err)
+	}
+	if _, err := db.ExecContext(ctx, "SELECT old FROM items LIMIT 0"); err != nil {
+		t.Fatalf("old column must still exist: %v", err)
+	}
+}
+
+func assertDependentBatchAuditOrder(t *testing.T, db *sql.DB, batchRun, dependentRun string) {
+	t.Helper()
+	var batchSucceeded bool
+	var dependent []string
+	for _, event := range readAudit(t, db) {
+		switch {
+		case event.Version == batchVersion && event.RunID == batchRun && event.Result == "succeeded":
+			batchSucceeded = true
+		case event.Version == largeBatchDependentVersion:
+			if !batchSucceeded || event.RunID != dependentRun {
+				t.Fatalf("dependent attempt began before batch success or in another run: %+v", event)
+			}
+			dependent = append(dependent, event.Result)
+		}
+	}
+	if len(dependent) != 2 || dependent[0] != "started" || dependent[1] != "succeeded" {
+		t.Fatalf("expected one successful dependent attempt, got %v", dependent)
+	}
 }
 
 func assertLargeBatchRows(t *testing.T, ctx context.Context, db *sql.DB, updatedThrough int64, laterRow bool) {
