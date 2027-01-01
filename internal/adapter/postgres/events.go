@@ -106,7 +106,7 @@ RETURNING event_id, occurred_at, attempt`
 	return event, nil
 }
 
-func (s *Store) StatusWithEvents(ctx context.Context) ([]domain.VersionRecord, map[string]audit.Event, error) {
+func (s *Store) StatusWithEvents(ctx context.Context) (engine.History, []domain.VersionRecord, map[string]audit.Event, error) {
 	return s.status(ctx, true)
 }
 

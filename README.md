@@ -1114,6 +1114,78 @@ For the Go API, pass the application's `trace.Tracer` as
 and does not configure or shut down the application's tracer provider.
 See the [OpenTelemetry Go instrumentation guide](https://opentelemetry.io/docs/languages/go/instrumentation/).
 
+### Read-Only Health Endpoint
+
+Run a separate server with read-only database credentials:
+
+```bash
+holgut health --config holgut.yaml --health-addr 127.0.0.1:8081 --health-timeout 2s
+curl -i http://127.0.0.1:8081/livez
+curl -i http://127.0.0.1:8081/readyz
+```
+
+- `GET /livez` returns 200 if the HTTP server responds, independent of PostgreSQL.
+- `GET /readyz` returns 200 if the database and source are readable, migration
+  history is consistent, and the highest applied version matches the highest
+  local version. A fresh database with no migrations and no untracked objects
+  can be ready; a database with pending migrations is not.
+- An unready response is HTTP 503 with `ready`, `database_connected`,
+  `current_version`, `expected_version` and `reasons`. Versions are empty when
+  unavailable or when there is no version. Reasons include `database_unavailable`,
+  `timeout`, `version_mismatch`, `failed_migration`, `changed_migration`,
+  `orphaned_migration` and `recovery_required`.
+
+Readiness reads history and audit events from one read-only database snapshot.
+It does not run migrations or Go callbacks, acquire the migration lock,
+create tables, or compare arbitrary schema objects with SQL definitions.
+Use a role with schema access and read access to existing history, audit and
+batch metadata. A concurrent readiness request returns `503 probe_busy`; it
+does not start a second database check. The server keeps running if the DB
+is down. Responses never include SQL, credentials, or raw errors.
+
+In Kubernetes, use `/livez` for liveness and `/readyz` for readiness.
+To let the kubelet reach the server on the pod IP, explicitly bind
+`--health-addr 0.0.0.0:8081` and restrict access with network policy.
+The server does not provide TLS or authentication. See
+[Kubernetes probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/).
+For Go applications, use `Migrator.Health(ctx)` or mount
+`Migrator.HealthHandler(timeout)` in your HTTP server.
+
+### Webhook Notifications
+
+To opt in, provide a receiver URL on a write command and inject
+`HOLGUT_WEBHOOK_SECRET` through your secret manager:
+
+```bash
+holgut up --config holgut.yaml --webhook-url https://gateway.example/migrations
+```
+
+Holgut POSTs one `migration_run_finished` event per migration invocation, after
+advisory-lock cleanup. It includes invocation and audit IDs (when assigned),
+command, outcome, UTC time, duration, step counts and a safe error code.
+Read-only commands, CLI usage errors, and connection errors before a run do
+not send notifications.
+
+The `X-Holgut-Signature-256` header is `sha256=` followed by the hex HMAC-SHA256
+of the exact request body. Verify it with a constant-time comparison, then
+deduplicate using the signed `invocation_id` in the body, also supplied as
+`X-Holgut-Delivery`. Retries use the same ID and payload. Use a receiver or
+gateway to route notifications to Slack, Telegram or email; Holgut does not
+send provider-specific payloads.
+
+Remote destinations require HTTPS; only literal loopback IPs may use HTTP.
+URLs cannot contain credentials, query parameters or fragments. Redirects
+are not followed. A `2xx` response acknowledges delivery. Holgut retries
+transport failures, `408`, `429` and `5xx` with backoff, respecting
+`Retry-After` within a three-second total budget and at most three attempts.
+Delivery is best effort, can produce duplicates and does not change migration
+state or exit codes. The final delivery result is logged when a logger is
+configured and counted in `holgut_webhook_deliveries_total` when metrics
+are enabled.
+
+In Go, create a destination with `holgut.NewWebhook(endpoint, secret)`
+and pass it as `holgut.Options.Webhook`.
+
 ### Audit History
 
 Attempts are numbered per version and direction

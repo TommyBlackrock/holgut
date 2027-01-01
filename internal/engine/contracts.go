@@ -16,7 +16,7 @@ type Store interface {
 	// History and optional table estimates share a single read-only snapshot.
 	WithPreview(ctx context.Context, read func(History, TableLookup) error) error
 	AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
-	StatusWithEvents(ctx context.Context) ([]domain.VersionRecord, map[string]audit.Event, error)
+	StatusWithEvents(ctx context.Context) (History, []domain.VersionRecord, map[string]audit.Event, error)
 	DBVersion(ctx context.Context) (string, error)
 	// Prepare checks the locked session and binds writes to its target schema.
 	Prepare(ctx context.Context) (Writer, error)

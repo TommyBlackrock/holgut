@@ -14,21 +14,27 @@ import (
 var ErrEmptyDSN = errors.New("empty postgres dsn")
 
 func Open(ctx context.Context, dsn string) (*sql.DB, error) {
+	db, err := OpenPool(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.PingContext(ctx); err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			return nil, fmt.Errorf("ping postgres: %w; additionally failed to close database: %w", err, closeErr)
+		}
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return db, nil
+}
+
+// OpenPool validates the configuration without requiring a live server.
+func OpenPool(dsn string) (*sql.DB, error) {
 	config, err := newConnConfig(dsn)
 	if err != nil {
 		return nil, err
 	}
 
-	db := stdlib.OpenDB(config)
-	if err := db.PingContext(ctx); err != nil {
-		if closeErr := db.Close(); closeErr != nil {
-			return nil, fmt.Errorf("ping postgres: %w; additionally failed to close database: %w", err, closeErr)
-		}
-
-		return nil, fmt.Errorf("ping postgres: %w", err)
-	}
-
-	return db, nil
+	return stdlib.OpenDB(config), nil
 }
 
 func newConnConfig(dsn string) (pgx.ConnConfig, error) {

@@ -34,41 +34,54 @@ func beginRun(ctx context.Context, logger *slog.Logger, m audit.Metadata, comman
 	return run
 }
 
-func (r runLifecycle) finish(ctx context.Context, report Report, err error) {
+func (r runLifecycle) finishedEvent(report Report, err error) audit.RunFinished {
+	now := time.Now()
+	event := audit.RunFinished{
+		Event: "migration_run_finished", InvocationID: report.InvocationID, RunID: report.RunID,
+		OccurredAt: now.UTC(), Command: r.command, Result: "succeeded", Stage: "complete",
+		DurationMS: now.Sub(r.started).Milliseconds(), Planned: len(report.Planned),
+		Applied: len(report.Applied), RolledBack: len(report.RolledBack),
+	}
+	if err != nil {
+		event.Result, event.Stage, event.ErrorCode = "failed", r.stage, runErrorCode(err)
+		switch {
+		case errors.Is(err, audit.ErrOutcomeUnknown):
+			event.Result = "unknown"
+		case errors.Is(err, audit.ErrBatchPaused):
+			event.Result = "paused"
+		case errors.Is(err, context.Canceled):
+			event.Result = "canceled"
+		}
+	} else if r.command == "up" && len(report.Planned) == 0 {
+		event.Result = "noop"
+	}
+	return event
+}
+
+func (r runLifecycle) finish(ctx context.Context, event audit.RunFinished) {
 	if r.logger == nil {
 		return
 	}
-	level, result := slog.LevelInfo, "succeeded"
-	stage := "complete"
-	if err != nil {
-		level, result, stage = slog.LevelError, "failed", r.stage
-		switch {
-		case errors.Is(err, audit.ErrOutcomeUnknown):
-			result = "unknown"
-		case errors.Is(err, audit.ErrBatchPaused):
-			result = "paused"
-		case errors.Is(err, context.Canceled):
-			result = "canceled"
-		}
-	} else if r.command == "up" && len(report.Planned) == 0 {
-		result = "noop"
+	level := slog.LevelInfo
+	if event.ErrorCode != "" {
+		level = slog.LevelError
 	}
 	attrs := []slog.Attr{
-		slog.String("event", "migration_run_finished"), slog.String("command", r.command),
-		slog.String("result", result), slog.String("stage", stage),
-		slog.Int64("duration_ms", time.Since(r.started).Milliseconds()),
+		slog.String("event", event.Event), slog.String("command", event.Command),
+		slog.String("result", event.Result), slog.String("stage", event.Stage),
+		slog.Int64("duration_ms", event.DurationMS),
 		slog.Bool("lock_acquired", r.lockAcquired),
-		slog.Int("planned", len(report.Planned)), slog.Int("applied", len(report.Applied)),
-		slog.Int("rolled_back", len(report.RolledBack)),
+		slog.Int("planned", event.Planned), slog.Int("applied", event.Applied),
+		slog.Int("rolled_back", event.RolledBack),
 	}
 	if r.lockAttempted {
 		attrs = append(attrs, slog.Int64("lock_wait_ms", r.lockWait.Milliseconds()))
 	}
-	if report.RunID != "" {
-		attrs = append(attrs, slog.String("run_id", report.RunID))
+	if event.RunID != "" {
+		attrs = append(attrs, slog.String("run_id", event.RunID))
 	}
-	if err != nil {
-		attrs = append(attrs, slog.String("error_code", runErrorCode(err)))
+	if event.ErrorCode != "" {
+		attrs = append(attrs, slog.String("error_code", event.ErrorCode))
 	}
 	if r.releaseFailed {
 		attrs = append(attrs, slog.Bool("lock_release_failed", true))

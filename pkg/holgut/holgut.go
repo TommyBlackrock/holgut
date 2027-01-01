@@ -67,6 +67,8 @@ type Options struct {
 	Logger                              *slog.Logger
 	// Metrics enables opt-in, process-local Prometheus instrumentation.
 	Metrics *Metrics
+	// Webhook enables bounded notifications after mutating calls finish.
+	Webhook *Webhook
 	// Tracer enables optional spans. The caller owns its provider and shutdown.
 	Tracer trace.Tracer
 	// Optional exact names checked before reading or creating migration history.
@@ -194,6 +196,9 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 		WithMigrationTimeouts(domain.MigrationTimeouts{Statement: opts.StatementTimeout, Lock: opts.LockTimeout})
 	if opts.Metrics != nil {
 		e = e.WithMetrics(&opts.Metrics.registry)
+	}
+	if opts.Webhook != nil && opts.Webhook.sender != nil {
+		e = e.WithWebhook(opts.Webhook.sender)
 	}
 	if opts.Tracer != nil {
 		e = e.WithTracer(oteltrace.Adapter{Tracer: opts.Tracer})
