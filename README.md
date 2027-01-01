@@ -1151,6 +1151,41 @@ The server does not provide TLS or authentication. See
 For Go applications, use `Migrator.Health(ctx)` or mount
 `Migrator.HealthHandler(timeout)` in your HTTP server.
 
+### Webhook Notifications
+
+To opt in, provide a receiver URL on a write command and inject
+`HOLGUT_WEBHOOK_SECRET` through your secret manager:
+
+```bash
+holgut up --config holgut.yaml --webhook-url https://gateway.example/migrations
+```
+
+Holgut POSTs one `migration_run_finished` event per migration invocation, after
+advisory-lock cleanup. It includes invocation and audit IDs (when assigned),
+command, outcome, UTC time, duration, step counts and a safe error code.
+Read-only commands, CLI usage errors, and connection errors before a run do
+not send notifications.
+
+The `X-Holgut-Signature-256` header is `sha256=` followed by the hex HMAC-SHA256
+of the exact request body. Verify it with a constant-time comparison, then
+deduplicate using the signed `invocation_id` in the body, also supplied as
+`X-Holgut-Delivery`. Retries use the same ID and payload. Use a receiver or
+gateway to route notifications to Slack, Telegram or email; Holgut does not
+send provider-specific payloads.
+
+Remote destinations require HTTPS; only literal loopback IPs may use HTTP.
+URLs cannot contain credentials, query parameters or fragments. Redirects
+are not followed. A `2xx` response acknowledges delivery. Holgut retries
+transport failures, `408`, `429` and `5xx` with backoff, respecting
+`Retry-After` within a three-second total budget and at most three attempts.
+Delivery is best effort, can produce duplicates and does not change migration
+state or exit codes. The final delivery result is logged when a logger is
+configured and counted in `holgut_webhook_deliveries_total` when metrics
+are enabled.
+
+In Go, create a destination with `holgut.NewWebhook(endpoint, secret)`
+and pass it as `holgut.Options.Webhook`.
+
 ### Audit History
 
 Attempts are numbered per version and direction

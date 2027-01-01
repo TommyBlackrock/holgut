@@ -28,8 +28,9 @@ func (h *histogram) observe(seconds float64) {
 }
 
 type snapshot struct {
-	up, down histogram
-	locks    int64
+	up, down                        histogram
+	locks                           int64
+	webhookDelivered, webhookFailed uint64
 }
 
 // Registry has no global state. Its zero value is ready for use.
@@ -62,6 +63,16 @@ func (r *Registry) CommittedDown(elapsed time.Duration) {
 	r.mu.Unlock()
 }
 
+func (r *Registry) WebhookCompleted(delivered bool) {
+	r.mu.Lock()
+	if delivered {
+		r.s.webhookDelivered++
+	} else {
+		r.s.webhookFailed++
+	}
+	r.mu.Unlock()
+}
+
 // WritePrometheus exports a consistent snapshot without holding a lock during I/O.
 func (r *Registry) WritePrometheus(w io.Writer) error {
 	r.mu.Lock()
@@ -77,10 +88,14 @@ holgut_migrations_rolled_back_total %d
 # HELP holgut_active_advisory_locks Acquired advisory locks whose cleanup is still pending in this process.
 # TYPE holgut_active_advisory_locks gauge
 holgut_active_advisory_locks %d
+# HELP holgut_webhook_deliveries_total Final webhook outcomes after retries.
+# TYPE holgut_webhook_deliveries_total counter
+holgut_webhook_deliveries_total{outcome="delivered"} %d
+holgut_webhook_deliveries_total{outcome="failed"} %d
 # HELP holgut_migration_duration_seconds Time to confirm a migration step, in seconds.
 # TYPE holgut_migration_duration_seconds histogram
 `
-	if _, err := fmt.Fprintf(w, header, s.up.count, s.down.count, s.locks); err != nil {
+	if _, err := fmt.Fprintf(w, header, s.up.count, s.down.count, s.locks, s.webhookDelivered, s.webhookFailed); err != nil {
 		return err
 	}
 	if err := s.up.write(w, "up"); err != nil {

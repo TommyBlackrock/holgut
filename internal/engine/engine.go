@@ -27,6 +27,7 @@ type Engine struct {
 	logger       *slog.Logger
 	metrics      *metrics.Registry
 	tracer       telemetry.Tracer
+	webhook      runWebhook
 	source       Source
 	store        Store
 	locker       Locker
@@ -109,8 +110,10 @@ func (e *Engine) runLocked(ctx context.Context, command string) (Report, error) 
 	run := beginRun(ctx, e.logger, e.metadata, command, id)
 	report, err := e.executeLocked(ctx, command, &run)
 	report.InvocationID = id
-	run.finish(ctx, report, err)
+	event := run.finishedEvent(report, err)
+	run.finish(ctx, event)
 	finish(traceErrorCode(err))
+	e.deliverWebhook(ctx, run.logger, event)
 	return report, err
 }
 

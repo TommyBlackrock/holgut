@@ -1736,10 +1736,15 @@ Holgut, не утверждения о текущих версиях други�
   стартовать при недоступной БД и завершаться по SIGINT/SIGTERM. Слушать
   loopback по умолчанию, внешний bind только явным флагом. Не привязывать
   liveness к доступности БД: см. [Kubernetes probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/).
-- Webhook-уведомления (Slack/Telegram/Email gateway) на успех/ошибку — простой POST с
-  JSON-пейлоадом, подписью запроса, timeout и ограниченным retry; не тащите SDK мессенджеров,
-  HTTP `net/http` достаточно. Ошибка уведомления не должна менять результат уже завершённой
-  DB-транзакции, но обязана быть видна в логах и метриках.
+- **B5. Webhook Notifications** (`feat/webhook-notifications`). Опциональный
+  `--webhook-url` с `HOLGUT_WEBHOOK_SECRET` и `Options.Webhook` в Go API.
+  Один итоговый JSON из B1 на пишущий вызов после освобождения advisory lock.
+  HMAC-SHA256 по телу, `X-Holgut-Delivery` равен `invocation_id` и не меняется
+  при повторе. Только HTTPS либо HTTP на loopback IP, без редиректов и без
+  DSN, SQL, имён миграций и сырых ошибок в теле. До трёх попыток в пределах 3 с
+  для временных ошибок; учитывать `Retry-After`. Сбой доставки не влияет на
+  результат миграции и виден в безопасном логе и счётчике B2. Без очереди
+  повторной доставки и без SDK Slack/Telegram: использовать шлюз.
 - **Неизменяемый audit log**, отдельно от мутируемой `holgut_schema_migrations`: append-only
   таблица (или лог-файл) `holgut_migration_events` — одна строка на каждое событие (`up
   started`, `up succeeded`, `up failed`, `down`, `redo`, кто запустил, когда, с каким DSN-хостом

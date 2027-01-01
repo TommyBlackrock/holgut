@@ -189,6 +189,8 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	var resumeID string
 	var resumeSet bool
 	var metricsAddr string
+	var webhookURL string
+	var webhookSet bool
 	var batch batchFlags
 	var commandFlags *flag.FlagSet
 	write := command == "up" || command == "down" || command == "redo" || command == "resume" || command == "cancel"
@@ -227,6 +229,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 				flags.StringVar(&labels.Environment, "environment", "", "deployment environment")
 				flags.StringVar(&labels.GitSHA, "git-sha", "", "deployment commit")
 				flags.StringVar(&labels.TraceID, "trace-id", "", "deployment trace ID")
+				flags.StringVar(&webhookURL, "webhook-url", "", "send signed terminal migration events")
 			}
 			if command == "status" {
 				flags.BoolVar(&verbose, "verbose", false, "include latest audit events")
@@ -252,9 +255,16 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		return exitUsage
 	}
 
+	if write {
+		commandFlags.Visit(func(f *flag.Flag) { webhookSet = webhookSet || f.Name == "webhook-url" })
+	}
 	preview := command == "plan" || command == "preflight" || dryRun
 	if metricsAddr != "" && preview {
 		writeln(a.stderr, "usage error: --metrics-addr cannot be combined with --dry-run")
+		return exitUsage
+	}
+	if webhookSet && preview {
+		writeln(a.stderr, "usage error: --webhook-url cannot be combined with --dry-run")
 		return exitUsage
 	}
 	if write || command == "status" {
@@ -312,6 +322,15 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	if !preview && write {
 		a.logger = newAuditLogger(a.stderr, logFormat)
 	}
+	var notifier *holgut.Webhook
+	if webhookSet {
+		secret, _ := a.lookupEnv("HOLGUT_WEBHOOK_SECRET")
+		notifier, err = holgut.NewWebhook(webhookURL, secret)
+		if err != nil {
+			writef(a.stderr, "usage error: %v\n", err)
+			return exitUsage
+		}
+	}
 	var registry *holgut.Metrics
 	if metricsAddr != "" {
 		registry = &holgut.Metrics{}
@@ -330,6 +349,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		Logger:              a.logger,
 		Metrics:             registry,
 		Tracer:              a.tracer,
+		Webhook:             notifier,
 		ExpectedDatabase:    cfg.ExpectedDatabase,
 		ExpectedSchema:      cfg.ExpectedSchema,
 		MigrationsDir:       cfg.MigrationsDir,
@@ -378,14 +398,15 @@ func validateGuardedFlags(flags *flag.FlagSet, args []string, command string, pr
 	for _, arg := range args {
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
 		guarded := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" ||
-			name == "lock-timeout" || name == "metrics-addr"
+			name == "lock-timeout" || name == "metrics-addr" || name == "webhook-url"
 		if command == "status" {
 			guarded = name == "strict"
 		}
 		if !strings.HasPrefix(arg, "-") || !guarded {
 			continue
 		}
-		if !seen[name] || previewOrIndex && name != "metrics-addr" {
+		// Exporters are rejected on previews by the caller, not on recovery.
+		if !seen[name] || previewOrIndex && name != "metrics-addr" && name != "webhook-url" {
 			return fmt.Errorf("unexpected or repeated --%s", name)
 		}
 		delete(seen, name)
@@ -536,6 +557,7 @@ Migration audit (up, down, redo, resume, cancel):
   --resume-run <id>               reconcile one interrupted index step without DDL (up/down)
   --log-format <text|json>        structured logs on stderr, default text
   --metrics-addr <host:port>      serve /metrics on loopback while the command runs
+  --webhook-url <url>             notify after a write run (HOLGUT_WEBHOOK_SECRET required)
   --actor <name>                  deployment identity, defaults to database role
   --environment <name>            public environment label
   --git-sha <sha>                 deployment revision
