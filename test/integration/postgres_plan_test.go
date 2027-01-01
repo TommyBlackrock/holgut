@@ -83,10 +83,11 @@ func TestPostgresPlanReadOnly(t *testing.T) {
 		case strings.HasPrefix(query, "begin") && strings.Contains(query, "read only") && strings.Contains(query, "repeatable read"):
 		case strings.HasPrefix(query, "select pg_catalog.current_database()"):
 		case strings.HasPrefix(query, "select version, name, status, checksum"):
-		case strings.HasPrefix(query, `select requested."schema", requested."table"`):
+		case strings.HasPrefix(query, "with targets as ("):
 			statsQueries++
-			if !strings.Contains(query, "pg_catalog.pg_class") || strings.Contains(query, "count(*)") {
-				t.Errorf("expected catalog estimates only: %s", query)
+			if !strings.Contains(query, "pg_catalog.pg_class") || !strings.Contains(query, "pg_catalog.pg_depend") ||
+				!strings.Contains(query, "pg_catalog.pg_constraint") || strings.Contains(query, "count(*)") {
+				t.Errorf("expected a single catalog read for estimates and dependencies: %s", query)
 			}
 		case strings.HasPrefix(query, "select run_id,command,migration_version"):
 		case query == "rollback":

@@ -43,7 +43,17 @@ type PlanStep struct {
 
 // OperationRisk describes one direct Up target using pre-migration statistics.
 // EstimatedBytes excludes indexes and TOAST. Nil estimates mean unknown.
+// Nil Dependencies means the target was not checked. DependenciesPartial
+// indicates that schema permissions hide some objects from this role.
 type OperationRisk = domain.OperationRisk
+
+// ObjectCheck describes a pending DDL target. Planned means the result
+// depends on an earlier statement in the preview, not only the catalog.
+type ObjectCheck = domain.ObjectCheck
+
+// Dependency describes an incoming foreign key, view or materialized view.
+// For foreign keys, Name is the referencing table, not the constraint.
+type Dependency = domain.Dependency
 
 // Unknown coverage must not hide an identified high-risk operation.
 func stepRisk(risks []OperationRisk) string {

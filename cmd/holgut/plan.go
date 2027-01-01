@@ -84,8 +84,22 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 			if r.Table != "" {
 				writef(out, " table=%q", r.Table)
 			}
+			if r.IndexName != "" {
+				writef(out, " index=%q", r.IndexName)
+			}
+			if r.Guard != "" {
+				writef(out, " guard=%q", r.Guard)
+			}
 			writef(out, " lock=%s rewrite=%s statistics=%s estimated_bytes=%s estimated_rows=%s\n",
 				r.Lock, r.Rewrite, r.Statistics, estimateLabel(r.EstimatedBytes), estimateLabel(r.EstimatedRows))
+			if c := r.ObjectCheck; c != nil {
+				source := ""
+				if c.Planned {
+					source = " (planned)"
+				}
+				writef(out, "    object: %s%s: %s\n", c.Status, source, c.Message)
+			}
+			writeDependencies(out, r)
 			writef(out, "    %s\n", r.Recommendation)
 		}
 		if step.NoTransaction {
@@ -103,6 +117,27 @@ func writePlan(w io.Writer, format string, plan holgut.Plan) error {
 		}
 	}
 	return out.Flush()
+}
+
+func writeDependencies(out io.Writer, risk holgut.OperationRisk) {
+	if risk.Dependencies == nil {
+		if risk.Table != "" && risk.Operation != "CREATE TABLE" {
+			writeln(out, "    dependencies: not checked")
+		}
+		return
+	}
+	suffix := ""
+	if risk.DependenciesPartial {
+		suffix = " visible (partial)"
+	}
+	writef(out, "    dependencies: %d%s\n", len(risk.Dependencies), suffix)
+	for _, dep := range risk.Dependencies {
+		writef(out, "      %s schema=%q name=%q", dep.Kind, dep.Schema, dep.Name)
+		if dep.Constraint != "" {
+			writef(out, " constraint=%q", dep.Constraint)
+		}
+		writeln(out)
+	}
 }
 
 func estimateLabel(value *int64) string {

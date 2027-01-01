@@ -59,7 +59,7 @@ type Plan struct {
 	Pending        []domain.Migration
 }
 
-// TableLookup is valid only inside WithPreview.
+// TableLookup reads fully qualified names (including absent ones) inside WithPreview.
 type TableLookup func([]domain.TableRef) (map[domain.TableRef]domain.TableStats, error)
 
 // Plan previews Up. The result is never cached or passed back to the executor.
@@ -83,7 +83,7 @@ func (e *Engine) Plan(ctx context.Context) (Plan, error) {
 		if plan.Pending == nil {
 			return nil
 		}
-		return assessPending(plan.Pending, lookup)
+		return assessPending(plan.Pending, history, lookup)
 	})
 	if err != nil {
 		return Plan{}, fmt.Errorf("read migration history: %w", err)

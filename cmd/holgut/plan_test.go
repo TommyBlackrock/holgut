@@ -57,6 +57,11 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 		Operation: "TRUNCATE", Line: 2, Level: "critical", Lock: "ACCESS EXCLUSIVE",
 		Rewrite: "not_expected", Statistics: "estimated", EstimatedBytes: &size,
 		EstimatedRows: &rows, Recommendation: "Review recovery.",
+		DependenciesPartial: true,
+		Dependencies: []holgut.Dependency{
+			{Kind: "foreign_key", Schema: "sales", Name: "orders", Constraint: "fk_item"},
+			{Kind: "view", Schema: "app", Name: "stock\nreport"},
+		},
 	}
 	r.Schema, r.Table = "app", "items"
 	plan.Pending[0].Risks = []holgut.OperationRisk{r}
@@ -65,7 +70,11 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 		if code != exitSuccess || diag != "" {
 			t.Fatalf("%v: %d %q", args, code, diag)
 		}
-		for _, part := range []string{"risk: critical", `schema="app" table="items"`, "lock=ACCESS EXCLUSIVE", "estimated_bytes=32768 estimated_rows=0", "Review recovery."} {
+		for _, part := range []string{
+			"risk: critical", `schema="app" table="items"`, "lock=ACCESS EXCLUSIVE",
+			"estimated_bytes=32768 estimated_rows=0", "Review recovery.", "dependencies: 2 visible (partial)",
+			`foreign_key schema="sales" name="orders" constraint="fk_item"`, `view schema="app" name="stock\nreport"`,
+		} {
 			if !strings.Contains(out, part) {
 				t.Errorf("%v: missing %q in %q", args, part, out)
 			}
@@ -75,6 +84,56 @@ func TestRiskReportInAllPreviews(t *testing.T) {
 		if code != exitSuccess || diag != "" || json.Unmarshal([]byte(out), &decoded) != nil || len(decoded.Pending) != 1 ||
 			decoded.Pending[0].RiskLevel != "critical" || len(decoded.Pending[0].Risks) != 1 || decoded.Pending[0].Risks[0].Table != "items" {
 			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+		got := decoded.Pending[0].Risks[0]
+		if !got.DependenciesPartial || !slices.Equal(got.Dependencies, r.Dependencies) ||
+			!strings.Contains(out, `"dependencies_partial":true`) || !strings.Contains(out, `"constraint":"fk_item"`) {
+			t.Errorf("%v: incomplete dependency report: %s", args, out)
+		}
+	}
+}
+
+func TestObjectChecksAreAdvisory(t *testing.T) {
+	plan := samplePlan()
+	plan.Pending[0].Findings = nil
+	r := holgut.OperationRisk{
+		Operation: "CREATE INDEX", IndexName: "idx\nitems", Guard: "IF NOT EXISTS",
+		ObjectCheck: &holgut.ObjectCheck{Status: "missing", Message: "Target not found.", Planned: true},
+	}
+	r.Table = "items"
+	plan.Pending[0].Risks = []holgut.OperationRisk{r}
+	for _, args := range [][]string{{"plan", "--strict"}, {"up", "--dry-run", "--strict"}, {"preflight", "--strict"}} {
+		code, out, diag := runPreview(t, &fakeMigrator{plan: plan}, args...)
+		if code != exitSuccess || diag != "" || !strings.Contains(out, `index="idx\nitems" guard="IF NOT EXISTS"`) ||
+			!strings.Contains(out, "object: missing (planned): Target not found.") {
+			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+		code, out, diag = runPreview(t, &fakeMigrator{plan: plan}, append(args, "--format=json")...)
+		if code != exitSuccess || diag != "" || !json.Valid([]byte(out)) ||
+			!strings.Contains(out, `"object_check":{"status":"missing"`) || !strings.Contains(out, `"planned":true`) ||
+			!strings.Contains(out, `"index_name":"idx\nitems"`) || !strings.Contains(out, `"guard":"IF NOT EXISTS"`) {
+			t.Fatalf("%v: %d %q %q", args, code, out, diag)
+		}
+	}
+}
+
+func TestDependencyCoverageInPlan(t *testing.T) {
+	for _, tc := range []struct {
+		deps       []holgut.Dependency
+		text, json string
+	}{
+		{nil, "dependencies: not checked", `"dependencies":null`},
+		{[]holgut.Dependency{}, "dependencies: 0", `"dependencies":[]`},
+	} {
+		plan := samplePlan()
+		r := holgut.OperationRisk{Operation: "DROP TABLE", Dependencies: tc.deps}
+		r.Table = "orders"
+		plan.Pending[0].Risks = []holgut.OperationRisk{r}
+		for format, want := range map[string]string{"text": tc.text, "json": tc.json} {
+			var out bytes.Buffer
+			if err := writePlan(&out, format, plan); err != nil || !strings.Contains(out.String(), want) {
+				t.Errorf("want %s in %s: %v", want, out.String(), err)
+			}
 		}
 	}
 }
