@@ -151,7 +151,9 @@ func TestPostgresLostLockSessionStopsMigration(t *testing.T) {
 	if tableExists(ctx, t, db, schema, goSmokeTable) || tableRowCount(ctx, t, db, schema, "holgut_schema_migrations") != 0 {
 		t.Fatal("lost session committed changes or wrote history from another connection")
 	}
-	if events := readAudit(t, db); len(events) != 1 || events[0].Result != "started" {
+	assertMigrationState(ctx, t, m, goSmokeVersion, holgut.StatusPending, "")
+	if events := readAudit(t, db); report.RunID == "" || len(events) != 1 ||
+		events[0].RunID != report.RunID || events[0].Result != "started" || events[0].Attempt != 1 {
 		t.Fatalf("lost session should leave an unmatched start: %+v", events)
 	}
 	disconnect = false
@@ -161,6 +163,15 @@ func TestPostgresLostLockSessionStopsMigration(t *testing.T) {
 	}
 	assertVersions(t, "retry after disconnect", retry.Applied, []string{goSmokeVersion})
 	assertMigrationState(ctx, t, m, goSmokeVersion, holgut.StatusApplied, goSmokeVersion)
+	if n := tableRowCount(ctx, t, db, schema, goSmokeTable); n != 1 {
+		t.Fatalf("rows after retry = %d, want 1", n)
+	}
+	if events := readAudit(t, db); retry.RunID == "" || retry.RunID == report.RunID || len(events) != 3 ||
+		events[0].RunID != report.RunID || events[0].Result != "started" ||
+		events[1].RunID != retry.RunID || events[1].Result != "started" || events[1].Attempt != 2 ||
+		events[2].RunID != retry.RunID || events[2].Result != "succeeded" || events[2].Attempt != 2 {
+		t.Fatalf("expected unmatched start followed by a successful retry: %+v", events)
+	}
 }
 
 func assertSQLState(t *testing.T, err error, code string) {

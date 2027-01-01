@@ -70,7 +70,8 @@ make test-integration
 ```
 
 The integration suite checks concurrent runners, rollback on history write failures,
-recovery after session loss, and UTC timestamps across time zones. To run it against
+recovery after session loss, lost commit acknowledgements, and UTC timestamps across
+time zones. To run it against
 an existing instance, set `HOLGUT_TEST_POSTGRES_DSN` to a dedicated test database and run
 `TZ=America/New_York go test -race -count=1 -v ./test/integration`. Tests create and
 drop isolated schemas. The disconnect test terminates its own PostgreSQL session.
