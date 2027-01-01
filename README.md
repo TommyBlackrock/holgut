@@ -1013,7 +1013,7 @@ holgut status --config holgut.yaml --verbose
 holgut status --config holgut.yaml --verbose --format=json
 ```
 
-The CLI writes structured attempt logs to stderr (text by default); stdout
+The CLI writes structured run and attempt logs to stderr (text by default); stdout
 reports committed steps in execution order, including partial progress on
 failure. `up`, `down` and `redo` accept `--actor`, `--environment`, `--trace-id`
 and `--git-sha`. Labels are public identifiers, not authenticated identities.
@@ -1025,7 +1025,98 @@ Use non-sensitive labels and migration names. Holgut logs neither the DSN
 nor SQL bodies, arguments or raw callback errors. New failure records store
 a SQLSTATE or a safe category. Treat errors returned by the Go API as private.
 
-Each command has one `run_id`. Attempts are numbered per version and direction
+### Run Lifecycle Logs
+
+For `up`, `down`, `redo`, `resume` and `cancel`, Holgut logs
+`migration_run_started` before loading migrations and `migration_run_finished`
+after the attempt to release the advisory lock. The same `invocation_id`
+links both events and any intermediate attempt or batch progress logs.
+Go callers can use `Options.Logger` and read `Report.InvocationID` even if
+the call fails before it obtains a `run_id`. Argument and database-open errors
+in the CLI occur before the migration run. Read-only previews do not emit
+lifecycle events.
+
+The finish event includes the total duration and counts of planned, applied
+and rolled-back steps. `lock_wait_ms` is present if acquisition was attempted
+and includes pool checkout. A failure includes its phase in `stage` and a
+safe `error_code`. `lock_release_failed` flags a cleanup failure without
+discarding committed counts. In addition to `succeeded` and `failed`, the
+result distinguishes `noop`, `canceled`, `paused` and `unknown`. Abrupt process
+termination can leave a start event without a finish event.
+
+`run_id` still identifies the database audit run; `--resume-run` can reuse it
+while getting a fresh `invocation_id`. Neither lifecycle event is written to
+the audit table. Output on stdout and exit codes are unchanged.
+
+### Prometheus Metrics
+
+Metrics are off by default. To scrape a running migration from the same host:
+
+```bash
+holgut up --config holgut.yaml --metrics-addr 127.0.0.1:9091
+curl http://127.0.0.1:9091/metrics  # Run in another terminal while Holgut is running.
+```
+
+The flag is available on mutating commands, not on previews. The CLI only
+binds loopback, reports the bound address on stderr, and exits without waiting
+for a scrape. An unavailable listener fails the command before it connects
+to PostgreSQL. Short-lived invocations can be missed, and each starts with
+fresh counters. For continuous scraping, keep a `holgut.Metrics` in a
+long-lived Go process, pass its address as `Options.Metrics`, and mount its
+`Handler()` at `/metrics`. The handler does not access the database.
+
+| Metric | Meaning |
+| --- | --- |
+| `holgut_migrations_applied_total` | Confirmed Up steps. |
+| `holgut_migrations_rolled_back_total` | Confirmed Down steps. |
+| `holgut_migration_duration_seconds` | Histogram for confirmed steps, labeled by `direction` (`up` or `down`). |
+| `holgut_active_advisory_locks` | Acquired locks still managed by this process, including cleanup. |
+
+Failed, paused, no-op and unconfirmed steps are not counted. A partial
+`redo` still counts its confirmed Down. The gauge is process-local, not a
+cluster-wide inspection of PostgreSQL locks. The endpoint uses the
+[Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/)
+without exporting migration names, DSNs or SQL.
+
+Import the [Holgut Migrations dashboard](docs/grafana/holgut-migrations.json)
+into Grafana and select the Prometheus data source that scrapes Holgut. It
+shows confirmed step counts, active advisory locks and p95 step duration from
+the histogram. It only reflects scraped samples; use long-lived Go processes
+for continuous monitoring.
+
+### OpenTelemetry Tracing
+
+Tracing and network export are disabled by default. To send OTLP/HTTP
+traces to a collector, set the full traces URL for the invocation:
+
+```bash
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces \
+  holgut up --config holgut.yaml --log-format=json
+```
+
+Use HTTPS for remote collectors. The generic `OTEL_EXPORTER_OTLP_ENDPOINT`
+alone does not enable Holgut tracing. The CLI exports as service `holgut`
+and gives the exporter up to two seconds to flush at exit. Delivery is
+best effort; an unavailable collector does not change stdout, the exit
+code or the migration outcome.
+
+The CLI command span contains the migration run or read operation.
+A write run contains spans for advisory lock acquisition (including
+pool checkout) and each migration step. Spans carry the migration
+version and direction, and safe error codes instead of driver messages.
+Holgut does not add DSNs, SQL, parameters or raw error messages to spans.
+Structured logs use `otel_trace_id` and `otel_span_id` to correlate the
+run and individual attempts. The audit `trace_id` remains a separate
+operator label supplied with `--trace-id`.
+
+For the Go API, pass the application's `trace.Tracer` as
+`holgut.Options.Tracer`. Holgut uses the incoming context as the parent
+and does not configure or shut down the application's tracer provider.
+See the [OpenTelemetry Go instrumentation guide](https://opentelemetry.io/docs/languages/go/instrumentation/).
+
+### Audit History
+
+Attempts are numbered per version and direction
 across runs. A successful `redo` records two pairs: down, then up. Inspect all
 events for a run in the target schema using a bound parameter:
 

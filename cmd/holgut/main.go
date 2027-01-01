@@ -17,7 +17,10 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/config"
 	"github.com/TommyBlackrock/holgut/internal/generator"
+	"github.com/TommyBlackrock/holgut/internal/oteltrace"
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -51,6 +54,7 @@ type app struct {
 	open      openFunc
 	createSQL createSQLFunc
 	logger    *slog.Logger
+	tracer    trace.Tracer
 }
 
 func main() {
@@ -74,7 +78,7 @@ func newApp(stdout io.Writer, stderr io.Writer) app {
 	}
 }
 
-func (a app) run(ctx context.Context, args []string) int {
+func (a app) run(ctx context.Context, args []string) (code int) {
 	if len(args) == 0 {
 		a.printUsage()
 
@@ -88,6 +92,28 @@ func (a app) run(ctx context.Context, args []string) int {
 		a.printUsage()
 
 		return exitSuccess
+	}
+
+	switch command {
+	case "create", "validate", "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "dbversion":
+		tracer, stop := a.startTracing(ctx)
+		defer stop()
+		if tracer != nil {
+			var finish func(string)
+			ctx, finish = (oteltrace.Adapter{Tracer: tracer}).Start(ctx, "holgut.cli."+command,
+				telemetry.Attribute{Key: "holgut.command", Value: command})
+			defer func() {
+				switch code {
+				case exitUsage:
+					finish("CLI_USAGE")
+				case exitError:
+					finish("CLI_ERROR")
+				default:
+					finish("")
+				}
+			}()
+			a.tracer = tracer
+		}
 	}
 
 	switch command {
@@ -160,6 +186,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	var labels audit.Metadata
 	var resumeID string
 	var resumeSet bool
+	var metricsAddr string
 	var batch batchFlags
 	var commandFlags *flag.FlagSet
 	write := command == "up" || command == "down" || command == "redo" || command == "resume" || command == "cancel"
@@ -184,6 +211,16 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 			if write {
 				batch.register(flags, command)
 				flags.StringVar(&logFormat, "log-format", "text", "migration logs: text or json")
+				flags.Func("metrics-addr", "serve Prometheus metrics on a loopback address", func(addr string) error {
+					if metricsAddr != "" {
+						return errors.New("--metrics-addr must not be repeated")
+					}
+					if err := validateMetricsAddr(addr); err != nil {
+						return err
+					}
+					metricsAddr = addr
+					return nil
+				})
 				flags.StringVar(&labels.Actor, "actor", "", "public deployment identity")
 				flags.StringVar(&labels.Environment, "environment", "", "deployment environment")
 				flags.StringVar(&labels.GitSHA, "git-sha", "", "deployment commit")
@@ -214,6 +251,10 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	}
 
 	preview := command == "plan" || command == "preflight" || dryRun
+	if metricsAddr != "" && preview {
+		writeln(a.stderr, "usage error: --metrics-addr cannot be combined with --dry-run")
+		return exitUsage
+	}
 	if write || command == "status" {
 		if err := validateGuardedFlags(commandFlags, args, command, preview || resumeSet); err != nil {
 			writef(a.stderr, "usage error: %v\n", err)
@@ -269,11 +310,24 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 	if !preview && write {
 		a.logger = newAuditLogger(a.stderr, logFormat)
 	}
+	var registry *holgut.Metrics
+	if metricsAddr != "" {
+		registry = &holgut.Metrics{}
+		addr, stop, err := serveMetrics(ctx, metricsAddr, registry, a.stderr)
+		if err != nil {
+			a.logger.ErrorContext(ctx, "open metrics listener", "error_code", "METRICS_LISTEN")
+			return exitError
+		}
+		defer stop()
+		a.logger.InfoContext(ctx, "metrics listener ready", "metrics_addr", addr)
+	}
 	m, err := a.open(ctx, cfg.DSN, holgut.Options{
 		ResumeRunID: resumeID,
 		Batch:       batch.options,
 		Actor:       labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
 		Logger:              a.logger,
+		Metrics:             registry,
+		Tracer:              a.tracer,
 		ExpectedDatabase:    cfg.ExpectedDatabase,
 		ExpectedSchema:      cfg.ExpectedSchema,
 		MigrationsDir:       cfg.MigrationsDir,
@@ -321,14 +375,15 @@ func validateGuardedFlags(flags *flag.FlagSet, args []string, command string, pr
 	flags.Visit(func(f *flag.Flag) { seen[f.Name] = true })
 	for _, arg := range args {
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		guarded := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" || name == "lock-timeout"
+		guarded := strings.HasPrefix(name, "batch-") || name == "version" || name == "statement-timeout" ||
+			name == "lock-timeout" || name == "metrics-addr"
 		if command == "status" {
 			guarded = name == "strict"
 		}
 		if !strings.HasPrefix(arg, "-") || !guarded {
 			continue
 		}
-		if !seen[name] || previewOrIndex {
+		if !seen[name] || previewOrIndex && name != "metrics-addr" {
 			return fmt.Errorf("unexpected or repeated --%s", name)
 		}
 		delete(seen, name)
@@ -389,8 +444,13 @@ func (a app) printReport(command string, report holgut.Report, err error) int {
 		writef(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
 	}
 	if err != nil {
-		if a.logger != nil && report.RunID != "" {
-			a.logger = a.logger.With("run_id", report.RunID)
+		if a.logger != nil {
+			if report.InvocationID != "" {
+				a.logger = a.logger.With("invocation_id", report.InvocationID)
+			}
+			if report.RunID != "" {
+				a.logger = a.logger.With("run_id", report.RunID)
+			}
 		}
 		a.databaseError(command+" failed", err)
 
@@ -468,6 +528,7 @@ Batch execution (up, down, redo, resume):
 Migration audit (up, down, redo, resume, cancel):
   --resume-run <id>               reconcile one interrupted index step without DDL (up/down)
   --log-format <text|json>        structured logs on stderr, default text
+  --metrics-addr <host:port>      serve /metrics on loopback while the command runs
   --actor <name>                  deployment identity, defaults to database role
   --environment <name>            public environment label
   --git-sha <sha>                 deployment revision

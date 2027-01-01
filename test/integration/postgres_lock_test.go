@@ -1,9 +1,13 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,8 +23,10 @@ func TestPostgresAdvisoryLockTimeout(t *testing.T) {
 	}
 	dir := t.TempDir()
 	writeMigration(t, dir)
+	var logs bytes.Buffer
 	m, err := holgut.New(db, holgut.Options{
 		MigrationsDir: dir, AdvisoryLockID: key, AdvisoryLockTimeout: 80 * time.Millisecond,
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -28,8 +34,26 @@ func TestPostgresAdvisoryLockTimeout(t *testing.T) {
 	// Fail promptly even if the configured timeout stops being enforced.
 	guard, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
-	if _, err := m.Up(guard); !errors.Is(err, holgut.ErrAdvisoryLockTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+	timedOut, err := m.Up(guard)
+	if !errors.Is(err, holgut.ErrAdvisoryLockTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected Holgut lock deadline, got %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want lifecycle logs only during lock timeout: %s", logs.String())
+	}
+	var started, finished map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &started); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &finished); err != nil {
+		t.Fatal(err)
+	}
+	wait, ok := finished["lock_wait_ms"].(float64)
+	if timedOut.InvocationID == "" || timedOut.RunID != "" || started["invocation_id"] != timedOut.InvocationID ||
+		finished["invocation_id"] != timedOut.InvocationID || finished["stage"] != "lock" ||
+		finished["error_code"] != "ADVISORY_LOCK_TIMEOUT" || finished["lock_acquired"] != false || !ok || wait <= 0 {
+		t.Fatalf("incorrect timeout diagnostics: %s", logs.String())
 	}
 	if guard.Err() != nil || tableExists(ctx, t, db, schema, "holgut_schema_migrations") {
 		t.Fatal("lock timeout expired the caller context or changed the database")

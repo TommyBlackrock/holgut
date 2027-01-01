@@ -12,8 +12,10 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/engine"
+	"github.com/TommyBlackrock/holgut/internal/oteltrace"
 	"github.com/TommyBlackrock/holgut/internal/source"
 	"github.com/TommyBlackrock/holgut/internal/sqlsafety"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -63,6 +65,10 @@ type Options struct {
 	// Optional public labels for audit events. Logger receives structured events.
 	Actor, Environment, GitSHA, TraceID string
 	Logger                              *slog.Logger
+	// Metrics enables opt-in, process-local Prometheus instrumentation.
+	Metrics *Metrics
+	// Tracer enables optional spans. The caller owns its provider and shutdown.
+	Tracer trace.Tracer
 	// Optional exact names checked before reading or creating migration history.
 	ExpectedDatabase string
 	ExpectedSchema   string
@@ -98,6 +104,7 @@ func (o Options) validateTimeouts() error {
 
 type Migrator struct {
 	engine *engine.Engine
+	tracer trace.Tracer
 	close  func() error
 }
 
@@ -185,7 +192,13 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 		WithResumeRun(opts.ResumeRunID).
 		WithBatch(opts.Batch).
 		WithMigrationTimeouts(domain.MigrationTimeouts{Statement: opts.StatementTimeout, Lock: opts.LockTimeout})
-	return &Migrator{engine: e}, nil
+	if opts.Metrics != nil {
+		e = e.WithMetrics(&opts.Metrics.registry)
+	}
+	if opts.Tracer != nil {
+		e = e.WithTracer(oteltrace.Adapter{Tracer: opts.Tracer})
+	}
+	return &Migrator{engine: e, tracer: opts.Tracer}, nil
 }
 
 func internalGoMigrations(migrations []GoMigration) []domain.GoMigration {
@@ -260,11 +273,13 @@ func (m *Migrator) Redo(ctx context.Context) (Report, error) {
 	return publicReport(report), nil
 }
 
-func (m *Migrator) Status(ctx context.Context) ([]StatusRow, error) {
+func (m *Migrator) Status(ctx context.Context) (_ []StatusRow, err error) {
 	if m == nil || m.engine == nil {
 		return nil, ErrNilMigrator
 	}
 
+	ctx, finish := m.startReadTrace(ctx, "status")
+	defer func() { finish(err) }()
 	rows, err := m.engine.Status(ctx)
 	if err != nil {
 		return nil, err
@@ -275,10 +290,12 @@ func (m *Migrator) Status(ctx context.Context) ([]StatusRow, error) {
 
 // StatusVerbose reads current state and the most recent attempt per version
 // in one snapshot. Old installations may have no audit events yet.
-func (m *Migrator) StatusVerbose(ctx context.Context) ([]StatusRow, error) {
+func (m *Migrator) StatusVerbose(ctx context.Context) (_ []StatusRow, err error) {
 	if m == nil || m.engine == nil {
 		return nil, ErrNilMigrator
 	}
+	ctx, finish := m.startReadTrace(ctx, "status")
+	defer func() { finish(err) }()
 	rows, err := m.engine.StatusVerbose(ctx)
 	if err != nil {
 		return nil, err
@@ -286,11 +303,13 @@ func (m *Migrator) StatusVerbose(ctx context.Context) ([]StatusRow, error) {
 	return publicStatusRows(rows), nil
 }
 
-func (m *Migrator) DBVersion(ctx context.Context) (string, error) {
+func (m *Migrator) DBVersion(ctx context.Context) (_ string, err error) {
 	if m == nil || m.engine == nil {
 		return "", ErrNilMigrator
 	}
 
+	ctx, finish := m.startReadTrace(ctx, "dbversion")
+	defer func() { finish(err) }()
 	return m.engine.DBVersion(ctx)
 }
 

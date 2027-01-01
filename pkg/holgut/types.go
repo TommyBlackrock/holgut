@@ -63,6 +63,9 @@ type MigrationSummary struct {
 }
 
 type Report struct {
+	// InvocationID identifies this call, even if no audit attempt was recorded.
+	InvocationID string
+	// RunID identifies the audit run and can be reused during recovery.
 	RunID      string
 	Planned    []MigrationSummary
 	Applied    []MigrationSummary

@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"runtime/debug"
 	"time"
+
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 )
 
 const (
@@ -171,7 +173,7 @@ func (e Event) Log(ctx context.Context, logger *slog.Logger) {
 	if e.ErrorCode != "" {
 		level = slog.LevelError
 	}
-	logger.Log(ctx, level, "migration attempt",
+	telemetry.Logger(ctx, logger).Log(ctx, level, "migration attempt",
 		"no_transaction", e.NoTransaction,
 		"event_id", e.EventID, "run_id", e.RunID, "command", e.Command,
 		"migration_version", e.Version, "migration_name", e.Name, "direction", e.Direction,

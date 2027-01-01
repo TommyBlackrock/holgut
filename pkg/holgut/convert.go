@@ -7,10 +7,11 @@ import (
 
 func publicReport(report engine.Report) Report {
 	return Report{
-		RunID:      report.RunID,
-		Planned:    publicMigrationSummaries(report.Planned),
-		Applied:    publicMigrationSummaries(report.Applied),
-		RolledBack: publicMigrationSummaries(report.RolledBack),
+		InvocationID: report.InvocationID,
+		RunID:        report.RunID,
+		Planned:      publicMigrationSummaries(report.Planned),
+		Applied:      publicMigrationSummaries(report.Applied),
+		RolledBack:   publicMigrationSummaries(report.RolledBack),
 	}
 }
 

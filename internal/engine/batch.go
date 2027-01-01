@@ -10,6 +10,7 @@ import (
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 )
 
 // A half-finished Down is just as dangerous as a half-finished Up, even
@@ -176,7 +177,7 @@ func (r attemptRun) logBatch(ctx context.Context, p domain.Checkpoint, base int6
 	} else if p.EstimatedRows > p.Processed && rate > 0 {
 		eta = float64(p.EstimatedRows-p.Processed) / rate
 	}
-	r.logger.InfoContext(ctx, "batch progress", "run_id", p.RunID, "migration_version", p.Version,
+	telemetry.Logger(ctx, r.logger).InfoContext(ctx, "batch progress", "run_id", p.RunID, "migration_version", p.Version,
 		"direction", string(p.Direction), "state", p.State, "processed", p.Processed, "batches", p.Batches,
 		"failures", p.Failures, "elapsed_ms", elapsed.Milliseconds(),
 		"rows_per_second", rate, "eta_seconds", eta)

@@ -18,7 +18,7 @@ var (
 	_ engine.Locker = (*Locker)(nil)
 
 	ErrAdvisoryLockNotHeld = errors.New("postgres advisory lock was not held")
-	ErrAdvisoryLockTimeout = errors.New("advisory lock timeout")
+	ErrAdvisoryLockTimeout = engine.ErrAdvisoryLockTimeout
 )
 
 type Locker struct {

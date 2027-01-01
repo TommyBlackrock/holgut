@@ -1681,16 +1681,49 @@ Holgut, не утверждения о текущих версиях други�
   статус информационный. Не подменять этой проверкой `preflight` или сверку схем.
 
 ### Phase B / v0.3.0 (1-2 месяца) — Observability
-- Добавьте JSON-хендлер `log/slog` и единый набор структурированных полей:
+- **B1. Migration Run Lifecycle Logs** (`feat/migration-run-observability`).
+  Для `up`, `down`, `redo`, `resume` и `cancel` поверх аудита A5 писать
+  `migration_run_started` до загрузки миграций и `migration_run_finished`
+  после освобождения лока или попытки очистки. Связывать логи вызова через
+  `invocation_id`, доступный как `holgut.Report.InvocationID`. Не менять `run_id`
+  аудита: при `--resume-run` он может переходить между вызовами. В итоговом
+  событии показать время выполнения, ожидание лока вместе с получением
+  соединения, числа шагов, стадию отказа и безопасный код ошибки.
+  Различать пустой план, отмену, паузу и неизвестный итог коммита.
+  Не писать эти события в БД, не менять stdout, коды выхода и read-only режимы.
+  Покрыть ранние отказы, восстановление, ошибку освобождения и реальный
+  таймаут получения лока тестами.
+- JSON-хендлер `log/slog` и структурированные поля попытки уже есть в A5:
   `run_id`, `migration_version`, `migration_name`, `direction`, `attempt`, `duration_ms`,
   `db_host`, `db_name`, `environment`, `actor`, `git_sha`, `trace_id`, `result` и безопасный
   код ошибки. Пароли, DSN целиком и SQL с пользовательскими данными в логи не попадают.
-- Prometheus-метрики (`migrations_applied_total`, `migration_duration_seconds`,
-  `active_advisory_locks`) за отдельным флагом `--metrics-addr`, без обязательной
-  зависимости в основном бинаре (build tag или просто необязательный http-сервер).
-- OpenTelemetry spans для каждой команды и миграции (`migration.version`, `direction`,
-  `db.system`, lock wait), с выключенным по умолчанию exporter; готовый Grafana dashboard
-  поверх Prometheus-метрик и trace correlation через `trace_id` в JSON-логах.
+- **B2. Prometheus Metrics** (`feat/prometheus-metrics`). Опциональный
+  `--metrics-addr HOST:PORT` для пишущих CLI-команд и `holgut.Options.Metrics`
+  для долгоживущих Go-процессов. `/metrics` в Prometheus text format без SDK.
+  Счётчики подтверждённых Up и Down, гистограмма длительности этих шагов в секундах
+  с двумя значениями `direction`, gauge захваченных локов до конца очистки.
+  Не учитывать неподтверждённый commit, паузу, откатившийся шаг и пустой план.
+  Если `redo` откатился успешно, а повторный Up упал, засчитать только Down.
+  По умолчанию порт не открывать. CLI слушает loopback, поднимает сервер до
+  подключения к БД и завершает его без ожидания scrape. Ошибка bind останавливает
+  явно заданный режим до изменений БД; ошибка HTTP не меняет итог миграции.
+  Без идентификаторов миграций, DSN, SQL и других динамических labels.
+  Короткий CLI может завершиться до scrape; для постоянных метрик использовать
+  Go API. Pushgateway, длительное хранение, health и трассировка вне B2.
+- **B3. OpenTelemetry Tracing** (`feat/opentelemetry-tracing`). Отключённый
+  по умолчанию OTLP/HTTP-экспорт и возможность передать собственный tracer
+  в Go API через `Options.Tracer`. CLI включает экспорт только при полном
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, с очередью из SDK и бюджетом до 2 с
+  на завершение экспорта. Держать SDK и сетевой экспорт вне движка.
+  Спан команды включает
+  дочерние спаны ожидания advisory lock и шагов миграции с `migration.version`,
+  `migration.direction` и `db.system.name`. В спаны не передавать DSN, SQL и
+  текст ошибок; отправлять только безопасный код. Ошибка экспорта не должна
+  менять итог миграции, а завершение экспорта в CLI имеет ограниченный таймаут.
+  Связывать логи по `otel_trace_id` и `otel_span_id`, сохраняя семантику
+  `trace_id` (метка пользователя), `invocation_id` и `run_id`.
+  Дашборд [Holgut Migrations](docs/grafana/holgut-migrations.json) показывает
+  подтверждённые шаги, активные локи и p95 длительности по метрикам B2.
 - Отдельный read-only health endpoint: DB connectivity, текущая/ожидаемая версия и наличие
   failed/changed/orphaned миграций. Он не запускает `up` и подходит для Kubernetes probes.
 - Webhook-уведомления (Slack/Telegram/Email gateway) на успех/ошибку — простой POST с
