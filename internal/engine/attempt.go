@@ -10,6 +10,7 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/metrics"
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 )
 
 type attemptRun struct {
@@ -21,16 +22,25 @@ type attemptRun struct {
 	writer      Writer
 	logger      *slog.Logger
 	metrics     *metrics.Registry
+	tracer      telemetry.Tracer
 	metadata    audit.Metadata
 	id, command string
 }
 
-func (r attemptRun) step(ctx context.Context, m domain.Migration, direction domain.Direction, before, after string) error {
+func (r attemptRun) step(ctx context.Context, m domain.Migration, direction domain.Direction, before, after string) (err error) {
+	if r.tracer != nil {
+		var finish func(string)
+		ctx, finish = telemetry.Start(ctx, r.tracer, "holgut.migration",
+			telemetry.Attribute{Key: "migration.version", Value: m.Version},
+			telemetry.Attribute{Key: "migration.direction", Value: string(direction)},
+			telemetry.Attribute{Key: "db.system.name", Value: "postgresql"})
+		defer func() { finish(traceErrorCode(err)) }()
+	}
 	if r.metrics == nil {
 		return r.executeStep(ctx, m, direction, before, after)
 	}
 	started := time.Now()
-	err := r.executeStep(ctx, m, direction, before, after)
+	err = r.executeStep(ctx, m, direction, before, after)
 	if err == nil {
 		elapsed := time.Since(started)
 		if direction == domain.DirectionUp {

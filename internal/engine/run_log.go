@@ -8,6 +8,7 @@ import (
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 )
 
 // ErrAdvisoryLockTimeout identifies the lock budget, not a migration timeout.
@@ -26,7 +27,7 @@ func beginRun(ctx context.Context, logger *slog.Logger, m audit.Metadata, comman
 	run := runLifecycle{command: command, stage: "validate", started: time.Now()}
 	if logger != nil {
 		run.logger = logger.With("invocation_id", id)
-		run.logger.InfoContext(ctx, "migration run started", "event", "migration_run_started",
+		telemetry.Logger(ctx, run.logger).InfoContext(ctx, "migration run started", "event", "migration_run_started",
 			"command", command, "actor", m.Actor, "environment", m.Environment, "git_sha", m.GitSHA,
 			"holgut_version", m.HolgutVersion, "trace_id", m.TraceID)
 	}
@@ -72,7 +73,7 @@ func (r runLifecycle) finish(ctx context.Context, report Report, err error) {
 	if r.releaseFailed {
 		attrs = append(attrs, slog.Bool("lock_release_failed", true))
 	}
-	r.logger.LogAttrs(context.WithoutCancel(ctx), level, "migration run finished", attrs...)
+	telemetry.Logger(ctx, r.logger).LogAttrs(context.WithoutCancel(ctx), level, "migration run finished", attrs...)
 }
 
 func runErrorCode(err error) string {

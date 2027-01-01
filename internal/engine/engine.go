@@ -13,6 +13,7 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
 	"github.com/TommyBlackrock/holgut/internal/metrics"
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 )
 
 const lockReleaseTimeout = 5 * time.Second
@@ -25,6 +26,7 @@ type Engine struct {
 	metadata     audit.Metadata
 	logger       *slog.Logger
 	metrics      *metrics.Registry
+	tracer       telemetry.Tracer
 	source       Source
 	store        Store
 	locker       Locker
@@ -76,6 +78,11 @@ func (e Engine) WithMetrics(registry *metrics.Registry) *Engine {
 	return &e
 }
 
+func (e Engine) WithTracer(tracer telemetry.Tracer) *Engine {
+	e.tracer = tracer
+	return &e
+}
+
 func (e Engine) WithResumeRun(id string) *Engine {
 	e.resumeRunID = id
 	return &e
@@ -95,10 +102,15 @@ func (e *Engine) Redo(ctx context.Context) (Report, error) {
 
 func (e *Engine) runLocked(ctx context.Context, command string) (Report, error) {
 	id := rand.Text()
+	ctx, finish := telemetry.Start(ctx, e.tracer, "holgut."+command,
+		telemetry.Attribute{Key: "db.system.name", Value: "postgresql"},
+		telemetry.Attribute{Key: "holgut.command", Value: command},
+		telemetry.Attribute{Key: "holgut.invocation_id", Value: id})
 	run := beginRun(ctx, e.logger, e.metadata, command, id)
 	report, err := e.executeLocked(ctx, command, &run)
 	report.InvocationID = id
 	run.finish(ctx, report, err)
+	finish(traceErrorCode(err))
 	return report, err
 }
 
@@ -113,8 +125,10 @@ func (e *Engine) executeLocked(ctx context.Context, command string, run *runLife
 	}
 	run.stage, run.lockAttempted = "lock", true
 	waitStarted := time.Now()
-	store, release, err := e.locker.Acquire(ctx)
+	lockCtx, finishLock := telemetry.Start(ctx, e.tracer, "holgut.advisory_lock.acquire")
+	store, release, err := e.locker.Acquire(lockCtx)
 	run.lockWait, run.lockAcquired = time.Since(waitStarted), err == nil
+	finishLock(traceErrorCode(err))
 	if err != nil {
 		return report, fmt.Errorf("acquire migration lock: %w", err)
 	}
@@ -193,7 +207,7 @@ func (e *Engine) executeLocked(ctx context.Context, command string, run *runLife
 		command = string(p.Direction)
 		resumed = &p
 	}
-	attempt := attemptRun{writer: writer, logger: run.logger, metrics: e.metrics, metadata: e.metadata, id: report.RunID, command: command,
+	attempt := attemptRun{writer: writer, logger: run.logger, metrics: e.metrics, tracer: e.tracer, metadata: e.metadata, id: report.RunID, command: command,
 		resume: unfinished, timeouts: e.timeouts, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
 	var current, prior string
 	for _, record := range records {

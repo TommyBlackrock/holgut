@@ -94,10 +94,16 @@ func (m *Migrator) Preflight(ctx context.Context) (Plan, error) {
 	return m.preview(ctx, true)
 }
 
-func (m *Migrator) preview(ctx context.Context, preflight bool) (Plan, error) {
+func (m *Migrator) preview(ctx context.Context, preflight bool) (_ Plan, err error) {
 	if m == nil || m.engine == nil {
 		return Plan{}, ErrNilMigrator
 	}
+	command := "plan"
+	if preflight {
+		command = "preflight"
+	}
+	ctx, finish := m.startReadTrace(ctx, command)
+	defer func() { finish(err) }()
 	plan, err := m.engine.Plan(ctx)
 	if err != nil && plan.Pending == nil {
 		return Plan{}, err

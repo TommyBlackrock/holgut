@@ -1078,6 +1078,42 @@ cluster-wide inspection of PostgreSQL locks. The endpoint uses the
 [Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/)
 without exporting migration names, DSNs or SQL.
 
+Import the [Holgut Migrations dashboard](docs/grafana/holgut-migrations.json)
+into Grafana and select the Prometheus data source that scrapes Holgut. It
+shows confirmed step counts, active advisory locks and p95 step duration from
+the histogram. It only reflects scraped samples; use long-lived Go processes
+for continuous monitoring.
+
+### OpenTelemetry Tracing
+
+Tracing and network export are disabled by default. To send OTLP/HTTP
+traces to a collector, set the full traces URL for the invocation:
+
+```bash
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces \
+  holgut up --config holgut.yaml --log-format=json
+```
+
+Use HTTPS for remote collectors. The generic `OTEL_EXPORTER_OTLP_ENDPOINT`
+alone does not enable Holgut tracing. The CLI exports as service `holgut`
+and gives the exporter up to two seconds to flush at exit. Delivery is
+best effort; an unavailable collector does not change stdout, the exit
+code or the migration outcome.
+
+The CLI command span contains the migration run or read operation.
+A write run contains spans for advisory lock acquisition (including
+pool checkout) and each migration step. Spans carry the migration
+version and direction, and safe error codes instead of driver messages.
+Holgut does not add DSNs, SQL, parameters or raw error messages to spans.
+Structured logs use `otel_trace_id` and `otel_span_id` to correlate the
+run and individual attempts. The audit `trace_id` remains a separate
+operator label supplied with `--trace-id`.
+
+For the Go API, pass the application's `trace.Tracer` as
+`holgut.Options.Tracer`. Holgut uses the incoming context as the parent
+and does not configure or shut down the application's tracer provider.
+See the [OpenTelemetry Go instrumentation guide](https://opentelemetry.io/docs/languages/go/instrumentation/).
+
 ### Audit History
 
 Attempts are numbered per version and direction

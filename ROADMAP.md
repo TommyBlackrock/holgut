@@ -1710,9 +1710,20 @@ Holgut, не утверждения о текущих версиях други�
   Без идентификаторов миграций, DSN, SQL и других динамических labels.
   Короткий CLI может завершиться до scrape; для постоянных метрик использовать
   Go API. Pushgateway, длительное хранение, health и трассировка вне B2.
-- OpenTelemetry spans для каждой команды и миграции (`migration.version`, `direction`,
-  `db.system`, lock wait), с выключенным по умолчанию exporter; готовый Grafana dashboard
-  поверх Prometheus-метрик и trace correlation через `trace_id` в JSON-логах.
+- **B3. OpenTelemetry Tracing** (`feat/opentelemetry-tracing`). Отключённый
+  по умолчанию OTLP/HTTP-экспорт и возможность передать собственный tracer
+  в Go API через `Options.Tracer`. CLI включает экспорт только при полном
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, с очередью из SDK и бюджетом до 2 с
+  на завершение экспорта. Держать SDK и сетевой экспорт вне движка.
+  Спан команды включает
+  дочерние спаны ожидания advisory lock и шагов миграции с `migration.version`,
+  `migration.direction` и `db.system.name`. В спаны не передавать DSN, SQL и
+  текст ошибок; отправлять только безопасный код. Ошибка экспорта не должна
+  менять итог миграции, а завершение экспорта в CLI имеет ограниченный таймаут.
+  Связывать логи по `otel_trace_id` и `otel_span_id`, сохраняя семантику
+  `trace_id` (метка пользователя), `invocation_id` и `run_id`.
+  Дашборд [Holgut Migrations](docs/grafana/holgut-migrations.json) показывает
+  подтверждённые шаги, активные локи и p95 длительности по метрикам B2.
 - Отдельный read-only health endpoint: DB connectivity, текущая/ожидаемая версия и наличие
   failed/changed/orphaned миграций. Он не запускает `up` и подходит для Kubernetes probes.
 - Webhook-уведомления (Slack/Telegram/Email gateway) на успех/ошибку — простой POST с

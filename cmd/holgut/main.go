@@ -17,7 +17,10 @@ import (
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/config"
 	"github.com/TommyBlackrock/holgut/internal/generator"
+	"github.com/TommyBlackrock/holgut/internal/oteltrace"
+	"github.com/TommyBlackrock/holgut/internal/telemetry"
 	"github.com/TommyBlackrock/holgut/pkg/holgut"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -51,6 +54,7 @@ type app struct {
 	open      openFunc
 	createSQL createSQLFunc
 	logger    *slog.Logger
+	tracer    trace.Tracer
 }
 
 func main() {
@@ -74,7 +78,7 @@ func newApp(stdout io.Writer, stderr io.Writer) app {
 	}
 }
 
-func (a app) run(ctx context.Context, args []string) int {
+func (a app) run(ctx context.Context, args []string) (code int) {
 	if len(args) == 0 {
 		a.printUsage()
 
@@ -88,6 +92,28 @@ func (a app) run(ctx context.Context, args []string) int {
 		a.printUsage()
 
 		return exitSuccess
+	}
+
+	switch command {
+	case "create", "validate", "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "dbversion":
+		tracer, stop := a.startTracing(ctx)
+		defer stop()
+		if tracer != nil {
+			var finish func(string)
+			ctx, finish = (oteltrace.Adapter{Tracer: tracer}).Start(ctx, "holgut.cli."+command,
+				telemetry.Attribute{Key: "holgut.command", Value: command})
+			defer func() {
+				switch code {
+				case exitUsage:
+					finish("CLI_USAGE")
+				case exitError:
+					finish("CLI_ERROR")
+				default:
+					finish("")
+				}
+			}()
+			a.tracer = tracer
+		}
 	}
 
 	switch command {
@@ -301,6 +327,7 @@ func (a app) runDatabaseCommand(ctx context.Context, command string, args []stri
 		Actor:       labels.Actor, Environment: labels.Environment, GitSHA: labels.GitSHA, TraceID: labels.TraceID,
 		Logger:              a.logger,
 		Metrics:             registry,
+		Tracer:              a.tracer,
 		ExpectedDatabase:    cfg.ExpectedDatabase,
 		ExpectedSchema:      cfg.ExpectedSchema,
 		MigrationsDir:       cfg.MigrationsDir,
