@@ -1226,8 +1226,29 @@ tables under the advisory lock, without backfilling events or changing past
 versions. For restricted deployments, have the schema owner initialize the
 tables first and grant the deployment role the access listed above. Keep
 table ownership separate from the deployment role. Holgut does not prune
-events; plan storage and archival accordingly. A database owner can modify
-the table. This is not a tamper-proof or independently stored audit trail.
+events; plan storage and archival accordingly.
+
+#### Append-only protection
+
+New `holgut_migration_events` and `holgut_batch_events` tables reject
+`UPDATE`, `DELETE` and `TRUNCATE` with SQLSTATE `55000`. They still accept
+inserts. The statement-level triggers fire in all
+[session replication modes](https://www.postgresql.org/docs/16/sql-altertable.html).
+The migration state and batch progress tables remain mutable.
+
+Existing installations keep working without a schema upgrade. To protect
+their existing journals, stop migration runners and run
+[protect-audit-journals.sql](docs/sql/protect-audit-journals.sql) as the
+journal owner in a dedicated PostgreSQL session. Set `search_path` to the
+intended Holgut schema before running the script. It is repeatable, preserves
+existing rows, and protects the Batch journal only if it exists. It may
+briefly block other access while installing the guards; lock waits time out
+after five seconds. This is an administrative script, not a Holgut migration.
+
+Give deployment roles only the journal privileges they need. An owner or
+superuser can disable or replace the guard or remove the table. This protects
+against ordinary SQL mutations, not a privileged actor, and does not replace
+external audit storage.
 
 ## Development
 

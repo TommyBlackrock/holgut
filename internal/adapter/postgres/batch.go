@@ -49,7 +49,9 @@ func (w *writer) EnsureBatchTables(ctx context.Context) error {
 	if !w.target.CanCreate {
 		return fmt.Errorf("%w: missing CREATE on schema for batch metadata", engine.ErrPreflight)
 	}
-	if _, err := w.db.ExecContext(ctx, fmt.Sprintf(batchDDL, batchTable(w.target.Schema), batchEvents(w.target.Schema))); err != nil {
+	ddl := fmt.Sprintf(batchDDL, batchTable(w.target.Schema), batchEvents(w.target.Schema)) +
+		protectAuditDDL(w.target.Schema, "holgut_batch_events")
+	if _, err := w.db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("create batch tables: %w", err)
 	}
 	w.target.HasBatches = true

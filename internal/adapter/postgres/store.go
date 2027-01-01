@@ -63,7 +63,7 @@ func (s *Store) prepare(ctx context.Context, resume bool) (engine.Writer, error)
 		ddl = fmt.Sprintf(createHistorySQL, w.table)
 	}
 	if !target.HasEvents {
-		ddl += fmt.Sprintf(createEventsSQL, w.events)
+		ddl += fmt.Sprintf(createEventsSQL, w.events) + protectAuditDDL(target.Schema, "holgut_migration_events")
 		w.target.HasEventMode = true
 	}
 	if ddl != "" {
