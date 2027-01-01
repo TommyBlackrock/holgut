@@ -83,6 +83,9 @@ jobs:
       - name: Test signed release tag checks
         run: bash scripts/test-release-tag.sh
 
+      - name: Rehearse PostgreSQL commit recovery
+        run: make rehearse-recovery
+
       - name: Build Docker image
         run: docker build -t holgut:ci .
 

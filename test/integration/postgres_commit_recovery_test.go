@@ -3,6 +3,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"net"
@@ -26,31 +27,11 @@ func TestPostgresUpAfterLostCommitReply(t *testing.T) {
 		"DROP TABLE commit_probe;")
 	opts := holgut.Options{MigrationsDir: dir, AdvisoryLockID: key, ExpectedSchema: schema}
 
-	dsn := dsnWithSearchPath(t, os.Getenv(postgresDSNEnv), schema)
-	config, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-	frame, err := (&pgproto3.Query{String: "commit"}).Encode(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dropNext, dropped atomic.Bool
-	config.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, conn net.Conn) (net.Conn, error) {
-		return &dropCommitReplyConn{Conn: conn, commitFrame: frame, dropNext: &dropNext, dropped: &dropped}, nil
-	}
-	writer := stdlib.OpenDB(*config)
-	t.Cleanup(func() {
-		if err := writer.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	writer, dropped := openCommitFaultDB(t, schema, false)
 	m, err := holgut.New(writer, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dropNext.Store(true)
 	report, err := m.Up(ctx)
 	if !errors.Is(err, holgut.ErrOutcomeUnknown) || !dropped.Load() ||
 		report.RunID == "" || len(report.Applied) != 0 {
@@ -84,27 +65,61 @@ func TestPostgresUpAfterLostCommitReply(t *testing.T) {
 	}
 }
 
-// Only the migration connection is wrapped, after any TLS negotiation. Once
-// the COMMIT query is sent, consume its reply here instead of delivering it to pgx.
-type dropCommitReplyConn struct {
-	net.Conn
-	commitFrame []byte
-	dropNext    *atomic.Bool
-	dropped     *atomic.Bool
-	dropReply   atomic.Bool
+func openCommitFaultDB(t *testing.T, schema string, beforeCommit bool) (*sql.DB, *atomic.Bool) {
+	t.Helper()
+	dsn := dsnWithSearchPath(t, os.Getenv(postgresDSNEnv), schema)
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	frame, err := (&pgproto3.Query{String: "commit"}).Encode(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var armed, dropped atomic.Bool
+	armed.Store(true)
+	config.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, conn net.Conn) (net.Conn, error) {
+		return &commitFaultConn{Conn: conn, commitFrame: frame, armed: &armed, dropped: &dropped, beforeCommit: beforeCommit}, nil
+	}
+	db := stdlib.OpenDB(*config)
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db, &dropped
 }
 
-func (c *dropCommitReplyConn) Write(p []byte) (int, error) {
-	if bytes.Equal(p, c.commitFrame) && c.dropNext.CompareAndSwap(true, false) {
+// Inject one fault on the writer connection, after any TLS negotiation.
+type commitFaultConn struct {
+	net.Conn
+	commitFrame  []byte
+	armed        *atomic.Bool
+	dropped      *atomic.Bool
+	beforeCommit bool
+	dropReply    atomic.Bool
+}
+
+func (c *commitFaultConn) Write(p []byte) (int, error) {
+	if bytes.Equal(p, c.commitFrame) && c.armed.CompareAndSwap(true, false) {
+		if c.beforeCommit {
+			if err := c.Close(); err != nil {
+				return 0, err
+			}
+			c.dropped.Store(true)
+			return 0, io.ErrUnexpectedEOF
+		}
 		c.dropReply.Store(true)
 	}
 	return c.Conn.Write(p)
 }
 
-func (c *dropCommitReplyConn) Read(p []byte) (int, error) {
+func (c *commitFaultConn) Read(p []byte) (int, error) {
 	if !c.dropReply.Load() {
 		return c.Conn.Read(p)
 	}
+	// The server must confirm COMMIT, but pgx must not see the reply.
 	defer func() { _ = c.Close() }()
 	frontend := pgproto3.NewFrontend(c.Conn, io.Discard)
 	committed := false

@@ -77,6 +77,11 @@ an existing instance, set `HOLGUT_TEST_POSTGRES_DSN` to a dedicated test databas
 drop isolated schemas. The disconnect test terminates its own PostgreSQL session.
 Without a test DSN these tests are skipped.
 
+Run `make rehearse-recovery` to reproduce a disconnect before COMMIT and a
+lost COMMIT reply on disposable PostgreSQL. See the
+[PostgreSQL recovery runbook](docs/postgres-recovery.md) for how to reconcile
+an interrupted run before retrying.
+
 For a prebuilt CLI, see [GitHub Releases](https://github.com/TommyBlackrock/holgut/releases)
 and the [release verification guide](docs/releasing.md). Use `holgut version`
 to confirm the installed version; `holgut dbversion` reports the database's

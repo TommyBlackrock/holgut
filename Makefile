@@ -32,6 +32,10 @@ bench:
 test-integration: integration-up
 	HOLGUT_TEST_POSTGRES_DSN='$(POSTGRES_DSN)' $(GO) test -v ./test/integration -count=1
 
+.PHONY: rehearse-recovery
+rehearse-recovery:
+	GO="$(GO)" bash scripts/rehearse-postgres-recovery.sh
+
 .PHONY: integration-up
 integration-up:
 	$(DOCKER_COMPOSE) -f $(INTEGRATION_COMPOSE) up -d
