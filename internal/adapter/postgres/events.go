@@ -134,19 +134,27 @@ FROM %s ORDER BY migration_version, event_id DESC`
 	}()
 	events = make(map[string]audit.Event)
 	for rows.Next() {
-		var e audit.Event
-		var after sql.NullString
-		if err := rows.Scan(&e.EventID, &e.Time, &e.RunID, &e.Command, &e.Version, &e.Name, &e.Checksum,
-			&e.Direction, &e.Attempt, &e.Before, &after, &e.Actor, &e.Role, &e.Host, &e.Database,
-			&e.Schema, &e.Environment, &e.HolgutVersion, &e.GitSHA, &e.TraceID,
-			&e.Result, &e.DurationMS, &e.ErrorCode, &e.NoTransaction); err != nil {
+		e, err := scanAuditEvent(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan migration event: %w", err)
 		}
-		e.Time, e.After = e.Time.UTC(), after.String
-		e.ErrorCode = audit.SafeStoredCode(e.ErrorCode)
 		events[e.Version] = e
 	}
 	return events, rows.Err()
+}
+
+func scanAuditEvent(row rowScanner) (audit.Event, error) {
+	var e audit.Event
+	var after sql.NullString
+	if err := row.Scan(&e.EventID, &e.Time, &e.RunID, &e.Command, &e.Version, &e.Name, &e.Checksum,
+		&e.Direction, &e.Attempt, &e.Before, &after, &e.Actor, &e.Role, &e.Host, &e.Database,
+		&e.Schema, &e.Environment, &e.HolgutVersion, &e.GitSHA, &e.TraceID,
+		&e.Result, &e.DurationMS, &e.ErrorCode, &e.NoTransaction); err != nil {
+		return audit.Event{}, err
+	}
+	e.Time, e.After = e.Time.UTC(), after.String
+	e.ErrorCode = audit.SafeStoredCode(e.ErrorCode)
+	return e, nil
 }
 
 func (w *writer) UnfinishedIndex(ctx context.Context) (*audit.Event, error) {

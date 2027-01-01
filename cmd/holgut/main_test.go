@@ -373,6 +373,10 @@ func (m *fakeMigrator) StatusVerbose(context.Context) ([]holgut.StatusRow, error
 	return m.statusRows, m.statusErr
 }
 
+func (m *fakeMigrator) AuditHistory(context.Context, holgut.AuditHistoryQuery) (holgut.AuditHistoryPage, error) {
+	return holgut.AuditHistoryPage{SchemaVersion: 1, Events: []holgut.AuditEvent{}}, nil
+}
+
 func (m *fakeMigrator) DBVersion(context.Context) (string, error) {
 	return m.dbVersion, m.dbVersionErr
 }

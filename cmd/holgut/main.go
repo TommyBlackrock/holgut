@@ -39,6 +39,7 @@ type migrator interface {
 	CancelBatch(context.Context, string) (holgut.Report, error)
 	Status(context.Context) ([]holgut.StatusRow, error)
 	StatusVerbose(context.Context) ([]holgut.StatusRow, error)
+	AuditHistory(context.Context, holgut.AuditHistoryQuery) (holgut.AuditHistoryPage, error)
 	DBVersion(context.Context) (string, error)
 	Close() error
 }
@@ -95,7 +96,7 @@ func (a app) run(ctx context.Context, args []string) (code int) {
 	}
 
 	switch command {
-	case "create", "validate", "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "dbversion":
+	case "create", "validate", "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "audit", "dbversion":
 		tracer, stop := a.startTracing(ctx)
 		defer stop()
 		if tracer != nil {
@@ -123,6 +124,8 @@ func (a app) run(ctx context.Context, args []string) (code int) {
 		return a.runValidate(ctx, commandArgs)
 	case "health":
 		return a.runHealth(ctx, commandArgs)
+	case "audit":
+		return a.runAuditHistory(ctx, commandArgs)
 	case "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
@@ -524,6 +527,7 @@ func (a app) printUsage() {
   holgut resume --version <version> [flags]
   holgut cancel --version <version> [flags]
   holgut status [flags] [--strict] [--verbose] [--format text|json]
+  holgut audit [flags] [--run-id id] [--version version] [--limit n] [--before-event-id id] [--format text|json]
   holgut dbversion [flags]
   holgut health [flags] [--health-addr host:port] [--health-timeout duration]
 

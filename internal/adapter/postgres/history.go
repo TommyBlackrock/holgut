@@ -55,9 +55,27 @@ func readPlanHistory(ctx context.Context, tx *sql.Tx, h *engine.History) error {
 
 // Read the target and its records on one connection, even when using a pool.
 func (s *Store) readSnapshot(ctx context.Context, read func(*sql.Tx, *engine.History) error) (history engine.History, err error) {
+	err = s.readOnly(ctx, func(tx *sql.Tx) error {
+		var err error
+		history, err = s.expected.inspect(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if history.HasBatches && !history.HasHistory {
+			return audit.ErrBatchUnavailable
+		}
+		if err := read(tx, &history); err != nil {
+			return fmt.Errorf("read history in schema %q: %w", history.Schema, err)
+		}
+		return nil
+	})
+	return history, err
+}
+
+func (s *Store) readOnly(ctx context.Context, read func(*sql.Tx) error) (err error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return history, fmt.Errorf("begin read-only snapshot: %w", withContextError(ctx, err))
+		return fmt.Errorf("begin read-only snapshot: %w", withContextError(ctx, err))
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -68,17 +86,7 @@ func (s *Store) readSnapshot(ctx context.Context, read func(*sql.Tx, *engine.His
 		}
 	}()
 
-	history, err = s.expected.inspect(ctx, tx)
-	if err == nil && history.HasBatches && !history.HasHistory {
-		return history, audit.ErrBatchUnavailable
-	}
-	if err != nil {
-		return history, err
-	}
-	if err := read(tx, &history); err != nil {
-		return history, fmt.Errorf("read history in schema %q: %w", history.Schema, err)
-	}
-	return history, nil
+	return read(tx)
 }
 
 // Check the session default, not transaction_read_only: the inspection itself
@@ -158,6 +166,19 @@ type Target struct {
 	Database, Schema string
 }
 
+func (expected Target) checkNames(database, schema string) error {
+	if expected.Database != "" && database != expected.Database {
+		return &engine.TargetError{Kind: "database", Expected: expected.Database, Actual: database}
+	}
+	if expected.Schema != "" && schema != expected.Schema {
+		return &engine.TargetError{Kind: "schema", Expected: expected.Schema, Actual: schema}
+	}
+	if strings.HasPrefix(schema, "pg_") || schema == "information_schema" {
+		return fmt.Errorf("%w: cannot use system or temporary schema %q", engine.ErrPreflight, schema)
+	}
+	return nil
+}
+
 func (expected Target) inspect(ctx context.Context, db targetReader) (history engine.History, err error) {
 	var path, kind, invalidColumn string
 	var filtered, readOnly, canCreate, permanent, canInsert, canUpdate, versionKey bool
@@ -176,14 +197,8 @@ func (expected Target) inspect(ctx context.Context, db targetReader) (history en
 	if history.Schema == "" {
 		return history, fmt.Errorf("%w: no usable target schema in search_path for role %q", engine.ErrPreflight, history.Role)
 	}
-	if expected.Database != "" && history.Database != expected.Database {
-		return history, &engine.TargetError{Kind: "database", Expected: expected.Database, Actual: history.Database}
-	}
-	if expected.Schema != "" && history.Schema != expected.Schema {
-		return history, &engine.TargetError{Kind: "schema", Expected: expected.Schema, Actual: history.Schema}
-	}
-	if strings.HasPrefix(history.Schema, "pg_") || history.Schema == "information_schema" {
-		return history, fmt.Errorf("%w: cannot use system or temporary schema %q", engine.ErrPreflight, history.Schema)
+	if err := expected.checkNames(history.Database, history.Schema); err != nil {
+		return history, err
 	}
 	if err := json.Unmarshal([]byte(path), &history.SearchPath); err != nil {
 		return history, fmt.Errorf("decode effective search_path: %w", err)
