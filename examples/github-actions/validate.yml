@@ -1,0 +1,18 @@
+name: Validate SQL migrations
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    # Replace both examples below with the same published Holgut version.
+    uses: TommyBlackrock/holgut/.github/workflows/validate-sarif.yml@v0.4.0
+    with:
+      holgut-version: v0.4.0
+      migrations-dir: ./migrations
+      # config: ./ci/holgut-validate.yaml

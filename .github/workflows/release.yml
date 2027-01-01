@@ -1,0 +1,70 @@
+name: Release archives
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  archives:
+    if: github.repository == 'TommyBlackrock/holgut' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release tag
+        env:
+          RELEASE_ALLOWED_SIGNERS: ${{ vars.RELEASE_ALLOWED_SIGNERS }}
+        run: bash scripts/verify-release-tag.sh "$GITHUB_REF_NAME"
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Test
+        run: go test -mod=readonly ./...
+
+      - name: Build and verify release archives
+        run: |
+          bash scripts/build-release.sh "$GITHUB_REF_NAME" dist/bundles
+          bash scripts/test-release-archives.sh "$GITHUB_REF_NAME" dist/bundles
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-archives
+          path: dist/bundles/
+          if-no-files-found: error
+
+  draft:
+    needs: archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-archives
+          path: bundles
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: bundles
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME" \
+            ./*.tar.gz ./*.zip SHA256SUMS

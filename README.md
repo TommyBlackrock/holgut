@@ -76,6 +76,11 @@ an existing instance, set `HOLGUT_TEST_POSTGRES_DSN` to a dedicated test databas
 drop isolated schemas. The disconnect test terminates its own PostgreSQL session.
 Without a test DSN these tests are skipped.
 
+For a prebuilt CLI, see [GitHub Releases](https://github.com/TommyBlackrock/holgut/releases)
+and the [release verification guide](docs/releasing.md). Use `holgut version`
+to confirm the installed version; `holgut dbversion` reports the database's
+migration version instead.
+
 ## Quick Start
 
 Create a migration:
@@ -255,6 +260,29 @@ Keep migrations inside the checkout for [GitHub code scanning](https://docs.gith
 Holgut does not upload reports. Configure CI to collect a completed report
 even when findings cause exit code `1`, and keep the validation exit status
 as the check result. Do not redirect stderr into the report.
+
+For GitHub Actions, use the [caller example](examples/github-actions/validate.yml)
+in your repository's `.github/workflows` directory. Set the workflow ref and
+`holgut-version` input to the same published version. The reusable workflow
+verifies that release's archive against `SHA256SUMS`, runs strict validation,
+and keeps `holgut-sarif` in the run's artifacts even when strict validation
+finds problems. It runs on `pull_request` with read-only repository access,
+no deployment secrets and no Code Scanning requirement. If a usage error
+prevents report generation, the check fails without a SARIF artifact.
+
+Keep database checks in a separate, trusted deployment job. Provide `DB_DSN`
+through its deployment environment, never through a fork PR job:
+
+```bash
+holgut status --strict --format json --dir ./migrations --dsn "$DB_DSN"
+holgut preflight --strict --format json --dir ./migrations --dsn "$DB_DSN" \
+  --expect-database mydb --expect-schema public
+```
+
+Both commands can block deployment without applying migrations. The
+`status --strict` command checks recorded history for drift and inconsistent
+states; `preflight --strict` also checks the target and its readiness to write.
+Treat exit `1` as a failed check and exit `2` as invalid usage or configuration.
 
 ## Migration Plans
 
@@ -861,6 +889,7 @@ holgut cancel --version <14-digit-version> [flags]
 holgut status [flags] [--strict] [--verbose] [--format text|json]
 holgut audit [flags] [--run-id id] [--version version] [--limit n] [--before-event-id id] [--format text|json]
 holgut dbversion [flags]
+holgut version
 ```
 
 Common flags:

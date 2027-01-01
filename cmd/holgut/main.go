@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
+	"github.com/TommyBlackrock/holgut/internal/buildinfo"
 	"github.com/TommyBlackrock/holgut/internal/config"
 	"github.com/TommyBlackrock/holgut/internal/generator"
 	"github.com/TommyBlackrock/holgut/internal/oteltrace"
@@ -118,6 +119,17 @@ func (a app) run(ctx context.Context, args []string) (code int) {
 	}
 
 	switch command {
+	case "version", "--version":
+		if len(commandArgs) != 0 {
+			writeln(a.stderr, "usage error: version does not accept arguments")
+			return exitUsage
+		}
+		version, _ := buildinfo.Holgut()
+		if _, err := fmt.Fprintln(a.stdout, version); err != nil {
+			writeln(a.stderr, "write version failed")
+			return exitError
+		}
+		return exitSuccess
 	case "create":
 		return a.runCreate(commandArgs)
 	case "validate":
@@ -529,6 +541,7 @@ func (a app) printUsage() {
   holgut status [flags] [--strict] [--verbose] [--format text|json]
   holgut audit [flags] [--run-id id] [--version version] [--limit n] [--before-event-id id] [--format text|json]
   holgut dbversion [flags]
+  holgut version
   holgut health [flags] [--health-addr host:port] [--health-timeout duration]
 
 Flags:

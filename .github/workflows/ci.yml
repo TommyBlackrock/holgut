@@ -77,6 +77,12 @@ jobs:
       - name: Build CLI
         run: go build -trimpath -o ./bin/holgut ./cmd/holgut
 
+      - name: Smoke-test strict SARIF validation
+        run: bash scripts/test-validate-sarif.sh "$PWD/bin/holgut"
+
+      - name: Test signed release tag checks
+        run: bash scripts/test-release-tag.sh
+
       - name: Build Docker image
         run: docker build -t holgut:ci .
 
