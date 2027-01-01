@@ -17,7 +17,7 @@ Current scope:
 - PostgreSQL migrations.
 - Timestamped SQL migration files.
 - Explicit Go migrations through the Go API.
-- `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `resume`, `cancel`, `status`, and `dbversion` commands.
+- `create`, `validate`, `plan`, `preflight`, `up`, `down`, `redo`, `resume`, `cancel`, `status`, `audit`, and `dbversion` commands.
 - Advisory lock protection for migration runs.
 - Optional transaction-local PostgreSQL statement and lock timeouts.
 - Migration checksums and read-only history checks for CI with `status --strict`.
@@ -465,6 +465,7 @@ Without assertions, Holgut uses the current database and first usable schema.
 | Existing history | Schema `USAGE` and `SELECT`, `INSERT`, `UPDATE` on `holgut_schema_migrations` |
 | Existing audit table | `SELECT` and `INSERT` on `holgut_migration_events`; no update or delete grant needed |
 | Read-only commands | Schema `USAGE` and permission to read existing history and batch metadata; `status --verbose` and `status --strict` also need `SELECT` on existing audit events |
+| `audit` | Schema `USAGE` and `SELECT` on `holgut_migration_events` when it exists; no access to current state or batch metadata needed |
 
 Preflight checks the session's default read-only mode, recovery state, history
 column types and nullability, and a usable unique key on `version`. An unusable
@@ -858,6 +859,7 @@ holgut redo [flags]
 holgut resume --version <14-digit-version> [flags]
 holgut cancel --version <14-digit-version> [flags]
 holgut status [flags] [--strict] [--verbose] [--format text|json]
+holgut audit [flags] [--run-id id] [--version version] [--limit n] [--before-event-id id] [--format text|json]
 holgut dbversion [flags]
 ```
 
@@ -1188,17 +1190,30 @@ and pass it as `holgut.Options.Webhook`.
 
 ### Audit History
 
-Attempts are numbered per version and direction
-across runs. A successful `redo` records two pairs: down, then up. Inspect all
-events for a run in the target schema using a bound parameter:
+Use `holgut audit` to inspect the migration journal independently of current
+state. It does not load migration files, acquire the advisory lock or create
+tables. It reads the migration event journal, not the separate Batch journal.
 
-```sql
-SELECT event_id, occurred_at, migration_version, direction, attempt, result,
-       version_before, version_after, duration_ms, error_code
-FROM holgut_migration_events
-WHERE run_id = $1
-ORDER BY event_id;
+```bash
+holgut audit --dsn "$DB_DSN" --limit 20
+holgut audit --dsn "$DB_DSN" --run-id "$RUN_ID" --version 20260701153000 --format json
 ```
+
+Filters match exactly and can be combined. Pages are ordered by descending
+`event_id`, with a default limit of 50 and a maximum of 500. To read the next
+page, keep the same filters and pass the returned cursor as
+`--before-event-id`. The cursor is exclusive. Each page uses its own
+read-only snapshot; a cursor does not freeze the journal across requests.
+Timestamps are in UTC.
+
+JSON output has `schema_version: 1`, `journal_exists` and an `events` array.
+`next_before_event_id` is present only when more events match. A missing
+journal returns `journal_exists: false` and an empty array, not an error.
+In Go, call `Migrator.AuditHistory(ctx, holgut.AuditHistoryQuery{...})`
+and pass `NextBeforeEventID` back as `BeforeEventID` for the next page.
+
+Attempts are numbered per version and direction across runs. A successful
+`redo` records two pairs: down, then up.
 
 - `started` commits before the migration begins. If it cannot be written,
   Holgut does not execute the migration.
@@ -1226,8 +1241,29 @@ tables under the advisory lock, without backfilling events or changing past
 versions. For restricted deployments, have the schema owner initialize the
 tables first and grant the deployment role the access listed above. Keep
 table ownership separate from the deployment role. Holgut does not prune
-events; plan storage and archival accordingly. A database owner can modify
-the table. This is not a tamper-proof or independently stored audit trail.
+events; plan storage and archival accordingly.
+
+#### Append-only protection
+
+New `holgut_migration_events` and `holgut_batch_events` tables reject
+`UPDATE`, `DELETE` and `TRUNCATE` with SQLSTATE `55000`. They still accept
+inserts. The statement-level triggers fire in all
+[session replication modes](https://www.postgresql.org/docs/16/sql-altertable.html).
+The migration state and batch progress tables remain mutable.
+
+Existing installations keep working without a schema upgrade. To protect
+their existing journals, stop migration runners and run
+[protect-audit-journals.sql](docs/sql/protect-audit-journals.sql) as the
+journal owner in a dedicated PostgreSQL session. Set `search_path` to the
+intended Holgut schema before running the script. It is repeatable, preserves
+existing rows, and protects the Batch journal only if it exists. It may
+briefly block other access while installing the guards; lock waits time out
+after five seconds. This is an administrative script, not a Holgut migration.
+
+Give deployment roles only the journal privileges they need. An owner or
+superuser can disable or replace the guard or remove the table. This protects
+against ordinary SQL mutations, not a privileged actor, and does not replace
+external audit storage.
 
 ## Development
 

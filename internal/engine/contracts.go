@@ -17,6 +17,7 @@ type Store interface {
 	WithPreview(ctx context.Context, read func(History, TableLookup) error) error
 	AllVersions(ctx context.Context) ([]domain.VersionRecord, error)
 	StatusWithEvents(ctx context.Context) (History, []domain.VersionRecord, map[string]audit.Event, error)
+	AuditHistory(context.Context, audit.HistoryQuery) (audit.HistoryPage, error)
 	DBVersion(ctx context.Context) (string, error)
 	// Prepare checks the locked session and binds writes to its target schema.
 	Prepare(ctx context.Context) (Writer, error)

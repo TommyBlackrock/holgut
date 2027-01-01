@@ -771,6 +771,10 @@ func (s *fakeStore) StatusWithEvents(ctx context.Context) (History, []domain.Ver
 	return s.history, s.all, nil, s.allErr
 }
 
+func (s *fakeStore) AuditHistory(context.Context, audit.HistoryQuery) (audit.HistoryPage, error) {
+	return audit.HistoryPage{Events: s.events}, s.allErr
+}
+
 func (s *fakeStore) AppendEvent(_ context.Context, event audit.Event) (audit.Event, error) {
 	s.recorder.add("store.event:" + event.Result)
 	if err := s.eventErr[event.Result]; err != nil {
