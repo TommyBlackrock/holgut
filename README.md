@@ -1013,7 +1013,7 @@ holgut status --config holgut.yaml --verbose
 holgut status --config holgut.yaml --verbose --format=json
 ```
 
-The CLI writes structured attempt logs to stderr (text by default); stdout
+The CLI writes structured run and attempt logs to stderr (text by default); stdout
 reports committed steps in execution order, including partial progress on
 failure. `up`, `down` and `redo` accept `--actor`, `--environment`, `--trace-id`
 and `--git-sha`. Labels are public identifiers, not authenticated identities.
@@ -1025,7 +1025,32 @@ Use non-sensitive labels and migration names. Holgut logs neither the DSN
 nor SQL bodies, arguments or raw callback errors. New failure records store
 a SQLSTATE or a safe category. Treat errors returned by the Go API as private.
 
-Each command has one `run_id`. Attempts are numbered per version and direction
+### Run Lifecycle Logs
+
+For `up`, `down`, `redo`, `resume` and `cancel`, Holgut logs
+`migration_run_started` before loading migrations and `migration_run_finished`
+after the attempt to release the advisory lock. The same `invocation_id`
+links both events and any intermediate attempt or batch progress logs.
+Go callers can use `Options.Logger` and read `Report.InvocationID` even if
+the call fails before it obtains a `run_id`. Argument and database-open errors
+in the CLI occur before the migration run. Read-only previews do not emit
+lifecycle events.
+
+The finish event includes the total duration and counts of planned, applied
+and rolled-back steps. `lock_wait_ms` is present if acquisition was attempted
+and includes pool checkout. A failure includes its phase in `stage` and a
+safe `error_code`. `lock_release_failed` flags a cleanup failure without
+discarding committed counts. In addition to `succeeded` and `failed`, the
+result distinguishes `noop`, `canceled`, `paused` and `unknown`. Abrupt process
+termination can leave a start event without a finish event.
+
+`run_id` still identifies the database audit run; `--resume-run` can reuse it
+while getting a fresh `invocation_id`. Neither lifecycle event is written to
+the audit table. Output on stdout and exit codes are unchanged.
+
+### Audit History
+
+Attempts are numbered per version and direction
 across runs. A successful `redo` records two pairs: down, then up. Inspect all
 events for a run in the target schema using a bound parameter:
 

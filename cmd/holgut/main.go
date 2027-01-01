@@ -389,8 +389,13 @@ func (a app) printReport(command string, report holgut.Report, err error) int {
 		writef(a.stdout, "applied %s %s\n", migration.Version, migration.Name)
 	}
 	if err != nil {
-		if a.logger != nil && report.RunID != "" {
-			a.logger = a.logger.With("run_id", report.RunID)
+		if a.logger != nil {
+			if report.InvocationID != "" {
+				a.logger = a.logger.With("invocation_id", report.InvocationID)
+			}
+			if report.RunID != "" {
+				a.logger = a.logger.With("run_id", report.RunID)
+			}
 		}
 		a.databaseError(command+" failed", err)
 

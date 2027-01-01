@@ -46,6 +46,21 @@ func TestAuditJSONLogs(t *testing.T) {
 	}
 }
 
+func TestLifecycleFailureCorrelatesCLIDiagnostic(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	a := newTestApp(&stdout, &stderr)
+	a.logger = newAuditLogger(&stderr, "json")
+	code := a.printReport("up", holgut.Report{InvocationID: "invocation"}, holgut.ErrAdvisoryLockTimeout)
+	var record map[string]any
+	if err := json.Unmarshal(stderr.Bytes(), &record); err != nil {
+		t.Fatal(err)
+	}
+	if code != exitError || stdout.Len() != 0 || record["invocation_id"] != "invocation" || record["run_id"] != nil ||
+		record["error_code"] != "ADVISORY_LOCK_TIMEOUT" {
+		t.Fatalf("code=%d stdout=%q record=%v", code, stdout.String(), record)
+	}
+}
+
 func TestConflictDiagnosticsDoNotEchoDriverErrors(t *testing.T) {
 	const version = "20260101000000"
 	conflict := domain.HistoryConflict(

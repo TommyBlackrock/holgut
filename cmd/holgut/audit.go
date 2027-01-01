@@ -44,8 +44,11 @@ func (a app) databaseError(operation string, err error) {
 	} {
 		if errors.Is(err, known) {
 			message += ": " + known.Error()
-			if errors.Is(known, holgut.ErrPreflight) {
+			switch {
+			case errors.Is(known, holgut.ErrPreflight):
 				code = "PREFLIGHT"
+			case errors.Is(known, holgut.ErrAdvisoryLockTimeout):
+				code = "ADVISORY_LOCK_TIMEOUT"
 			}
 			break
 		}

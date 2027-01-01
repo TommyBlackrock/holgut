@@ -39,26 +39,21 @@ func (e Engine) WithBatch(o domain.BatchOptions) *Engine {
 }
 
 func (e Engine) Resume(ctx context.Context, version string) (Report, error) {
-	if version == "" || e.resumeRunID != "" {
-		return Report{}, audit.ErrBatchConflict
-	}
 	e.batchVersion = version
 	return e.runLocked(ctx, "resume")
 }
 
 func (e Engine) CancelBatch(ctx context.Context, version string) (Report, error) {
-	if version == "" || e.resumeRunID != "" {
-		return Report{}, audit.ErrBatchConflict
-	}
 	e.batchVersion = version
 	return e.runLocked(ctx, "cancel")
 }
 
 type Report struct {
-	RunID      string
-	Planned    []domain.Migration
-	Applied    []domain.Migration
-	RolledBack []domain.Migration
+	InvocationID string
+	RunID        string
+	Planned      []domain.Migration
+	Applied      []domain.Migration
+	RolledBack   []domain.Migration
 }
 
 func New(source Source, store Store, locker Locker) *Engine {
@@ -91,12 +86,28 @@ func (e *Engine) Redo(ctx context.Context) (Report, error) {
 	return e.runLocked(ctx, "redo")
 }
 
-func (e *Engine) runLocked(ctx context.Context, command string) (report Report, err error) {
+func (e *Engine) runLocked(ctx context.Context, command string) (Report, error) {
+	id := rand.Text()
+	run := beginRun(ctx, e.logger, e.metadata, command, id)
+	report, err := e.executeLocked(ctx, command, &run)
+	report.InvocationID = id
+	run.finish(ctx, report, err)
+	return report, err
+}
+
+func (e *Engine) executeLocked(ctx context.Context, command string, run *runLifecycle) (report Report, err error) {
+	if (command == "resume" || command == "cancel") && (e.batchVersion == "" || e.resumeRunID != "") {
+		return report, audit.ErrBatchConflict
+	}
+	run.stage = "load"
 	migrations, err := e.source.All(ctx)
 	if err != nil {
 		return report, fmt.Errorf("load migrations: %w", err)
 	}
+	run.stage, run.lockAttempted = "lock", true
+	waitStarted := time.Now()
 	store, release, err := e.locker.Acquire(ctx)
+	run.lockWait, run.lockAcquired = time.Since(waitStarted), err == nil
 	if err != nil {
 		return report, fmt.Errorf("acquire migration lock: %w", err)
 	}
@@ -105,10 +116,15 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 			err = errors.Join(err, ctx.Err())
 		}
 		if releaseErr := releaseLock(release); releaseErr != nil {
+			run.releaseFailed = true
+			if err == nil {
+				run.stage = "release"
+			}
 			err = errors.Join(err, releaseErr)
 		}
 	}()
 
+	run.stage = "prepare"
 	prepare := store.Prepare
 	if e.resumeRunID != "" || e.batchVersion != "" {
 		prepare = store.PrepareResume
@@ -129,6 +145,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 	if err != nil {
 		return report, fmt.Errorf("check interrupted index operation: %w", err)
 	}
+	run.stage = "plan"
 	report.RunID = rand.Text()
 	if unfinished != nil || e.resumeRunID != "" {
 		if unfinished == nil || e.resumeRunID == "" || unfinished.RunID != e.resumeRunID || unfinished.Direction != command {
@@ -157,6 +174,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 			p.State = domain.BatchCancelled
 			p.ErrorCode = "BATCH_CANCELLED"
 			p.Revision++
+			run.stage = "execute"
 			return report, writer.WithTx(ctx, func(ctx context.Context, tx TxStore) error {
 				return tx.SaveBatch(ctx, p, "cancel", e.batch, e.metadata)
 			})
@@ -164,7 +182,7 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		command = string(p.Direction)
 		resumed = &p
 	}
-	run := attemptRun{writer: writer, logger: e.logger, metadata: e.metadata, id: report.RunID, command: command,
+	attempt := attemptRun{writer: writer, logger: run.logger, metadata: e.metadata, id: report.RunID, command: command,
 		resume: unfinished, timeouts: e.timeouts, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
 	var current, prior string
 	for _, record := range records {
@@ -198,8 +216,9 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 		if resumed != nil && (len(report.Planned) != 1 || report.Planned[0].Version != resumed.Version) {
 			return report, audit.ErrBatchConflict
 		}
+		run.stage = "execute"
 		for _, migration := range report.Planned {
-			if err := run.step(ctx, migration, domain.DirectionUp, current, migration.Version); err != nil {
+			if err := attempt.step(ctx, migration, domain.DirectionUp, current, migration.Version); err != nil {
 				return report, err
 			}
 			report.Applied = append(report.Applied, migration)
@@ -225,12 +244,13 @@ func (e *Engine) runLocked(ctx context.Context, command string) (report Report, 
 	if err != nil {
 		return report, err
 	}
-	if err := run.step(ctx, migration, domain.DirectionDown, current, prior); err != nil {
+	run.stage = "execute"
+	if err := attempt.step(ctx, migration, domain.DirectionDown, current, prior); err != nil {
 		return report, err
 	}
 	report.RolledBack = append(report.RolledBack, migration)
 	if command == "redo" {
-		if err := run.step(ctx, migration, domain.DirectionUp, prior, current); err != nil {
+		if err := attempt.step(ctx, migration, domain.DirectionUp, prior, current); err != nil {
 			return report, err
 		}
 		report.Applied = append(report.Applied, migration)
