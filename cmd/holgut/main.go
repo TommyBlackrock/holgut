@@ -121,6 +121,8 @@ func (a app) run(ctx context.Context, args []string) (code int) {
 		return a.runCreate(commandArgs)
 	case "validate":
 		return a.runValidate(ctx, commandArgs)
+	case "health":
+		return a.runHealth(ctx, commandArgs)
 	case "plan", "preflight", "up", "down", "redo", "resume", "cancel", "status", "dbversion":
 		return a.runDatabaseCommand(ctx, command, commandArgs)
 	default:
@@ -502,6 +504,7 @@ func (a app) printUsage() {
   holgut cancel --version <version> [flags]
   holgut status [flags] [--strict] [--verbose] [--format text|json]
   holgut dbversion [flags]
+  holgut health [flags] [--health-addr host:port] [--health-timeout duration]
 
 Flags:
   --config <path>                 YAML config path
@@ -512,6 +515,10 @@ Flags:
   --type <sql|go>                 migration type, default sql
   --validate-utf8=<true|false>    validate SQL migration files as UTF-8
   --advisory-lock-timeout <dur>   wait for a migration lock, default 30s
+
+Health server (health):
+  --health-addr <host:port>       listen address, default 127.0.0.1:8081
+  --health-timeout <dur>          readiness check budget, default 2s
 
 Transactional SQL and Go migrations (up, down, redo):
   --statement-timeout <dur>       PostgreSQL time per statement, default inherited

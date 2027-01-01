@@ -1114,6 +1114,43 @@ For the Go API, pass the application's `trace.Tracer` as
 and does not configure or shut down the application's tracer provider.
 See the [OpenTelemetry Go instrumentation guide](https://opentelemetry.io/docs/languages/go/instrumentation/).
 
+### Read-Only Health Endpoint
+
+Run a separate server with read-only database credentials:
+
+```bash
+holgut health --config holgut.yaml --health-addr 127.0.0.1:8081 --health-timeout 2s
+curl -i http://127.0.0.1:8081/livez
+curl -i http://127.0.0.1:8081/readyz
+```
+
+- `GET /livez` returns 200 if the HTTP server responds, independent of PostgreSQL.
+- `GET /readyz` returns 200 if the database and source are readable, migration
+  history is consistent, and the highest applied version matches the highest
+  local version. A fresh database with no migrations and no untracked objects
+  can be ready; a database with pending migrations is not.
+- An unready response is HTTP 503 with `ready`, `database_connected`,
+  `current_version`, `expected_version` and `reasons`. Versions are empty when
+  unavailable or when there is no version. Reasons include `database_unavailable`,
+  `timeout`, `version_mismatch`, `failed_migration`, `changed_migration`,
+  `orphaned_migration` and `recovery_required`.
+
+Readiness reads history and audit events from one read-only database snapshot.
+It does not run migrations or Go callbacks, acquire the migration lock,
+create tables, or compare arbitrary schema objects with SQL definitions.
+Use a role with schema access and read access to existing history, audit and
+batch metadata. A concurrent readiness request returns `503 probe_busy`; it
+does not start a second database check. The server keeps running if the DB
+is down. Responses never include SQL, credentials, or raw errors.
+
+In Kubernetes, use `/livez` for liveness and `/readyz` for readiness.
+To let the kubelet reach the server on the pod IP, explicitly bind
+`--health-addr 0.0.0.0:8081` and restrict access with network policy.
+The server does not provide TLS or authentication. See
+[Kubernetes probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/).
+For Go applications, use `Migrator.Health(ctx)` or mount
+`Migrator.HealthHandler(timeout)` in your HTTP server.
+
 ### Audit History
 
 Attempts are numbered per version and direction

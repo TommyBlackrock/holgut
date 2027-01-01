@@ -1724,8 +1724,18 @@ Holgut, не утверждения о текущих версиях други�
   `trace_id` (метка пользователя), `invocation_id` и `run_id`.
   Дашборд [Holgut Migrations](docs/grafana/holgut-migrations.json) показывает
   подтверждённые шаги, активные локи и p95 длительности по метрикам B2.
-- Отдельный read-only health endpoint: DB connectivity, текущая/ожидаемая версия и наличие
-  failed/changed/orphaned миграций. Он не запускает `up` и подходит для Kubernetes probes.
+- **B4. Read-Only Health Endpoint** (`feat/read-only-health-endpoint`).
+  Долгоживущий `holgut health` и Go API `Migrator.Health` / `HealthHandler`.
+  `GET /livez` проверяет только работу HTTP-сервера. `GET /readyz` возвращает
+  200 или 503: доступность БД, текущая applied-версия и максимальная версия
+  в источнике, стабильные коды причин для failed/changed/orphaned,
+  out-of-order, незаконченных Batch/NoTransaction и несовпадения версий.
+  Читать историю и аудит одним read-only снимком, без advisory lock, `up`,
+  callback-ов и создания служебных таблиц. Не возвращать DSN, SQL, сообщения
+  драйвера или имена миграций. Ограничивать время и параллелизм запросов;
+  стартовать при недоступной БД и завершаться по SIGINT/SIGTERM. Слушать
+  loopback по умолчанию, внешний bind только явным флагом. Не привязывать
+  liveness к доступности БД: см. [Kubernetes probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/).
 - Webhook-уведомления (Slack/Telegram/Email gateway) на успех/ошибку — простой POST с
   JSON-пейлоадом, подписью запроса, timeout и ограниченным retry; не тащите SDK мессенджеров,
   HTTP `net/http` достаточно. Ошибка уведомления не должна менять результат уже завершённой

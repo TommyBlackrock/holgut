@@ -767,8 +767,8 @@ func (s *fakeStore) DBVersion(ctx context.Context) (string, error) {
 	return s.dbVersion, nil
 }
 
-func (s *fakeStore) StatusWithEvents(ctx context.Context) ([]domain.VersionRecord, map[string]audit.Event, error) {
-	return s.all, nil, s.allErr
+func (s *fakeStore) StatusWithEvents(ctx context.Context) (History, []domain.VersionRecord, map[string]audit.Event, error) {
+	return s.history, s.all, nil, s.allErr
 }
 
 func (s *fakeStore) AppendEvent(_ context.Context, event audit.Event) (audit.Event, error) {

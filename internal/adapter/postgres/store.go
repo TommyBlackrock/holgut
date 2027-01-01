@@ -106,12 +106,12 @@ func (s *writer) VersionRecords(ctx context.Context) ([]domain.VersionRecord, er
 }
 
 func (s *Store) AllVersions(ctx context.Context) ([]domain.VersionRecord, error) {
-	records, _, err := s.status(ctx, false)
+	_, records, _, err := s.status(ctx, false)
 	return records, err
 }
 
-func (s *Store) status(ctx context.Context, verbose bool) (records []domain.VersionRecord, events map[string]audit.Event, err error) {
-	_, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
+func (s *Store) status(ctx context.Context, verbose bool) (history engine.History, records []domain.VersionRecord, events map[string]audit.Event, err error) {
+	history, err = s.readSnapshot(ctx, func(tx *sql.Tx, target *engine.History) error {
 		if !target.HasHistory {
 			return nil
 		}
@@ -139,7 +139,7 @@ func (s *Store) status(ctx context.Context, verbose bool) (records []domain.Vers
 		}
 		return readErr
 	})
-	return records, events, err
+	return history, records, events, err
 }
 
 func (s *Store) DBVersion(ctx context.Context) (version string, err error) {

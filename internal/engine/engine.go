@@ -300,7 +300,7 @@ func (e *Engine) status(ctx context.Context, verbose bool) ([]domain.StatusRow, 
 	var records []domain.VersionRecord
 	var events map[string]audit.Event
 	if verbose {
-		records, events, err = e.store.StatusWithEvents(ctx)
+		_, records, events, err = e.store.StatusWithEvents(ctx)
 	} else {
 		records, err = e.store.AllVersions(ctx)
 	}
@@ -308,8 +308,12 @@ func (e *Engine) status(ctx context.Context, verbose bool) ([]domain.StatusRow, 
 		return nil, fmt.Errorf("list migration versions: %w", err)
 	}
 
+	return statusRows(migrations, records, events), nil
+}
+
+func statusRows(migrations []domain.Migration, records []domain.VersionRecord, events map[string]audit.Event) []domain.StatusRow {
 	rows := buildStatusRows(migrations, records, events)
-	if verbose {
+	if len(events) > 0 {
 		// An interrupted first Up may not have a history row or even a local file.
 		for version, event := range events {
 			if !event.NoTransaction || event.Result != audit.Started {
@@ -326,7 +330,7 @@ func (e *Engine) status(ctx context.Context, verbose bool) ([]domain.StatusRow, 
 			rows[i].LatestEvent = &event
 		}
 	}
-	return rows, nil
+	return rows
 }
 
 func (e *Engine) DBVersion(ctx context.Context) (string, error) {
