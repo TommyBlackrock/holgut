@@ -12,6 +12,7 @@ import (
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
+	"github.com/TommyBlackrock/holgut/internal/metrics"
 )
 
 const lockReleaseTimeout = 5 * time.Second
@@ -23,6 +24,7 @@ type Engine struct {
 	resumeRunID  string
 	metadata     audit.Metadata
 	logger       *slog.Logger
+	metrics      *metrics.Registry
 	source       Source
 	store        Store
 	locker       Locker
@@ -69,6 +71,11 @@ func (e Engine) WithAudit(metadata audit.Metadata, logger *slog.Logger) *Engine 
 	return &e
 }
 
+func (e Engine) WithMetrics(registry *metrics.Registry) *Engine {
+	e.metrics = registry
+	return &e
+}
+
 func (e Engine) WithResumeRun(id string) *Engine {
 	e.resumeRunID = id
 	return &e
@@ -110,6 +117,10 @@ func (e *Engine) executeLocked(ctx context.Context, command string, run *runLife
 	run.lockWait, run.lockAcquired = time.Since(waitStarted), err == nil
 	if err != nil {
 		return report, fmt.Errorf("acquire migration lock: %w", err)
+	}
+	if e.metrics != nil {
+		e.metrics.LockAcquired()
+		defer e.metrics.LockReleased()
 	}
 	defer func() {
 		if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
@@ -182,7 +193,7 @@ func (e *Engine) executeLocked(ctx context.Context, command string, run *runLife
 		command = string(p.Direction)
 		resumed = &p
 	}
-	attempt := attemptRun{writer: writer, logger: run.logger, metadata: e.metadata, id: report.RunID, command: command,
+	attempt := attemptRun{writer: writer, logger: run.logger, metrics: e.metrics, metadata: e.metadata, id: report.RunID, command: command,
 		resume: unfinished, timeouts: e.timeouts, batch: e.batch.Defaults(), checkpoints: checkpoints, resumed: resumed}
 	var current, prior string
 	for _, record := range records {

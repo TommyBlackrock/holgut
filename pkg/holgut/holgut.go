@@ -63,6 +63,8 @@ type Options struct {
 	// Optional public labels for audit events. Logger receives structured events.
 	Actor, Environment, GitSHA, TraceID string
 	Logger                              *slog.Logger
+	// Metrics enables opt-in, process-local Prometheus instrumentation.
+	Metrics *Metrics
 	// Optional exact names checked before reading or creating migration history.
 	ExpectedDatabase string
 	ExpectedSchema   string
@@ -185,6 +187,9 @@ func newWithSource(db *sql.DB, opts Options, migrationSource engine.Source) (*Mi
 		WithResumeRun(opts.ResumeRunID).
 		WithBatch(opts.Batch).
 		WithMigrationTimeouts(domain.MigrationTimeouts{Statement: opts.StatementTimeout, Lock: opts.LockTimeout})
+	if opts.Metrics != nil {
+		e = e.WithMetrics(&opts.Metrics.registry)
+	}
 	return &Migrator{engine: e}, nil
 }
 

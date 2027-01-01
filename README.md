@@ -1048,6 +1048,36 @@ termination can leave a start event without a finish event.
 while getting a fresh `invocation_id`. Neither lifecycle event is written to
 the audit table. Output on stdout and exit codes are unchanged.
 
+### Prometheus Metrics
+
+Metrics are off by default. To scrape a running migration from the same host:
+
+```bash
+holgut up --config holgut.yaml --metrics-addr 127.0.0.1:9091
+curl http://127.0.0.1:9091/metrics  # Run in another terminal while Holgut is running.
+```
+
+The flag is available on mutating commands, not on previews. The CLI only
+binds loopback, reports the bound address on stderr, and exits without waiting
+for a scrape. An unavailable listener fails the command before it connects
+to PostgreSQL. Short-lived invocations can be missed, and each starts with
+fresh counters. For continuous scraping, keep a `holgut.Metrics` in a
+long-lived Go process, pass its address as `Options.Metrics`, and mount its
+`Handler()` at `/metrics`. The handler does not access the database.
+
+| Metric | Meaning |
+| --- | --- |
+| `holgut_migrations_applied_total` | Confirmed Up steps. |
+| `holgut_migrations_rolled_back_total` | Confirmed Down steps. |
+| `holgut_migration_duration_seconds` | Histogram for confirmed steps, labeled by `direction` (`up` or `down`). |
+| `holgut_active_advisory_locks` | Acquired locks still managed by this process, including cleanup. |
+
+Failed, paused, no-op and unconfirmed steps are not counted. A partial
+`redo` still counts its confirmed Down. The gauge is process-local, not a
+cluster-wide inspection of PostgreSQL locks. The endpoint uses the
+[Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/)
+without exporting migration names, DSNs or SQL.
+
 ### Audit History
 
 Attempts are numbered per version and direction

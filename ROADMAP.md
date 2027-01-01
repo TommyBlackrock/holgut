@@ -1697,9 +1697,19 @@ Holgut, не утверждения о текущих версиях други�
   `run_id`, `migration_version`, `migration_name`, `direction`, `attempt`, `duration_ms`,
   `db_host`, `db_name`, `environment`, `actor`, `git_sha`, `trace_id`, `result` и безопасный
   код ошибки. Пароли, DSN целиком и SQL с пользовательскими данными в логи не попадают.
-- Prometheus-метрики (`migrations_applied_total`, `migration_duration_seconds`,
-  `active_advisory_locks`) за отдельным флагом `--metrics-addr`, без обязательной
-  зависимости в основном бинаре (build tag или просто необязательный http-сервер).
+- **B2. Prometheus Metrics** (`feat/prometheus-metrics`). Опциональный
+  `--metrics-addr HOST:PORT` для пишущих CLI-команд и `holgut.Options.Metrics`
+  для долгоживущих Go-процессов. `/metrics` в Prometheus text format без SDK.
+  Счётчики подтверждённых Up и Down, гистограмма длительности этих шагов в секундах
+  с двумя значениями `direction`, gauge захваченных локов до конца очистки.
+  Не учитывать неподтверждённый commit, паузу, откатившийся шаг и пустой план.
+  Если `redo` откатился успешно, а повторный Up упал, засчитать только Down.
+  По умолчанию порт не открывать. CLI слушает loopback, поднимает сервер до
+  подключения к БД и завершает его без ожидания scrape. Ошибка bind останавливает
+  явно заданный режим до изменений БД; ошибка HTTP не меняет итог миграции.
+  Без идентификаторов миграций, DSN, SQL и других динамических labels.
+  Короткий CLI может завершиться до scrape; для постоянных метрик использовать
+  Go API. Pushgateway, длительное хранение, health и трассировка вне B2.
 - OpenTelemetry spans для каждой команды и миграции (`migration.version`, `direction`,
   `db.system`, lock wait), с выключенным по умолчанию exporter; готовый Grafana dashboard
   поверх Prometheus-метрик и trace correlation через `trace_id` в JSON-логах.

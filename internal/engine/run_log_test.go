@@ -11,6 +11,7 @@ import (
 
 	"github.com/TommyBlackrock/holgut/internal/audit"
 	"github.com/TommyBlackrock/holgut/internal/domain"
+	"github.com/TommyBlackrock/holgut/internal/metrics"
 )
 
 type runLogRecord struct {
@@ -70,7 +71,8 @@ func TestRunLifecycle(t *testing.T) {
 			}
 			store := &fakeStore{recorder: rec, prepareErr: tc.prepare, commitErr: tc.commit, txStore: &fakeTxStore{recorder: rec}}
 			locker := &fakeLocker{recorder: rec, store: store, acquireErr: tc.lock, releaseErr: tc.release}
-			e := New(source, store, locker).WithAudit(audit.Metadata{}, slog.New(slog.NewJSONHandler(&out, nil)))
+			var registry metrics.Registry
+			e := New(source, store, locker).WithAudit(audit.Metadata{}, slog.New(slog.NewJSONHandler(&out, nil))).WithMetrics(&registry)
 			report, err := e.Up(t.Context())
 			expected := errors.Join(tc.source, tc.lock, tc.prepare, tc.commit, tc.release)
 			if (err == nil) != (expected == nil) || strings.Contains(out.String(), private.Error()) {
@@ -102,6 +104,17 @@ func TestRunLifecycle(t *testing.T) {
 			}
 			if tc.release != nil && last.Applied != 1 {
 				t.Fatal("release failure hid a committed migration")
+			}
+			var exported bytes.Buffer
+			if err := registry.WritePrometheus(&exported); err != nil {
+				t.Fatal(err)
+			}
+			want := "holgut_migrations_applied_total 0\n"
+			if tc.migrate && tc.commit == nil {
+				want = "holgut_migrations_applied_total 1\n"
+			}
+			if !strings.Contains(exported.String(), want) || !strings.Contains(exported.String(), "holgut_active_advisory_locks 0\n") {
+				t.Fatalf("bad counters or leaked gauge: %s", exported.String())
 			}
 		})
 	}
